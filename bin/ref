@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Usage: ref [--dir DIR] <BOT>
 
-Prints the next Ref line, e.g. "Ref: CHIEF-2s". One GLOBAL counter is shared by
+Prints the next Ref line with an America/New_York timestamp, e.g.
+"Ref: CHIEF-2s 2026-12-20_11:51:00 am" (rule of 2026-12-20). The timestamp is
+yyyy-mm-dd_hh:mm:ss am/pm: 12-hour zero-padded hour (01-12), lowercase am/pm.
+
+One GLOBAL counter is shared by
 all bots, encoded in base 36 (0-9a-z) and never reset, so the id is unique
 across every bot and cross-references are unambiguous.
 
@@ -59,6 +63,14 @@ def agent_hint() -> str:
     return ""
 
 
+def ref_timestamp(dt: datetime) -> str:
+    """yyyy-mm-dd_hh:mm:ss am/pm in America/New_York (12-hour, zero-padded, lowercase)."""
+    dt = dt.astimezone(ET)
+    hour12 = dt.hour % 12 or 12
+    ampm = "am" if dt.hour < 12 else "pm"
+    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}_{hour12:02d}:{dt.minute:02d}:{dt.second:02d} {ampm}"
+
+
 def base36(n: int) -> str:
     if n <= 0:
         return "0"
@@ -103,13 +115,14 @@ def main() -> None:
         n += 1
         ident = base36(n)
         atomic_write(count_path, str(n) + "\n")
-        ts = datetime.now(ET).isoformat(timespec="seconds")
+        now = datetime.now(ET)
+        ts = now.isoformat(timespec="seconds")
         line = f"{ident}\t{bot}\t{ts}\t{agent_hint()}\n"
         with open(log_path, "a") as log:
             log.write(line)
             log.flush()
             os.fsync(log.fileno())
-    print(f"Ref: {bot}-{ident}")
+    print(f"Ref: {bot}-{ident} {ref_timestamp(now)}")
 
 
 if __name__ == "__main__":
