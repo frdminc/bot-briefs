@@ -1,16 +1,18 @@
-# fairemail-link
+# multiemail-link
 
 Static HTTPS redirect page that opens an email in the FairEmail Android app
 by its RFC 5322 Message-ID (FairEmail handles `mid:<url-encoded-message-id>`,
 without angle brackets).
 
-Live: https://fairemail-link.pages.dev/
+Live: https://multiemail-link.pages.dev/
+
+Previously published as `fairemail-link`. https://fairemail-link.pages.dev/ still serves the same pages, so older links keep working.
 
 ## Usage
 
-- `https://fairemail-link.pages.dev/m/<url-encoded-message-id>`
-- `https://fairemail-link.pages.dev/?mid=<url-encoded-message-id>`
-- `https://fairemail-link.pages.dev/m/?mid=<url-encoded-message-id>`
+- `https://multiemail-link.pages.dev/m/<url-encoded-message-id>`
+- `https://multiemail-link.pages.dev/?mid=<url-encoded-message-id>`
+- `https://multiemail-link.pages.dev/m/?mid=<url-encoded-message-id>`
 - Optional Gmail fallback: add `?th=<gmail-thread-hex>&account=<email>`
   Picks mobile or desktop Gmail automatically: the Gmail button points to
   the detected one, and a smaller link offers the other.
@@ -21,7 +23,7 @@ always shows a large "Open in FairEmail" button.
 
 ## Email client picker (primary)
 
-- `https://fairemail-link.pages.dev/e/?th=<gmail-thread-hex>&account=<email>&mid=<url-encoded-message-id>`
+- `https://multiemail-link.pages.dev/e/?th=<gmail-thread-hex>&account=<email>&mid=<url-encoded-message-id>`
 - `mid` and `account` are optional. `/?th=<hex>&account=<email>&mid=...` shows the same picker
   (Cloudflare Pages redirects `/e?th=...` to `/?th=...`).
 
@@ -38,8 +40,8 @@ the thread buttons are disabled when `mid` is valid; otherwise an error card is 
 
 ## Smart Gmail thread links
 
-- `https://fairemail-link.pages.dev/g/<gmail-thread-hex>?account=<email>`
-- `https://fairemail-link.pages.dev/g/?th=<gmail-thread-hex>&account=<email>`
+- `https://multiemail-link.pages.dev/g/<gmail-thread-hex>?account=<email>`
+- `https://multiemail-link.pages.dev/g/?th=<gmail-thread-hex>&account=<email>`
 
 `account` is optional. The page detects mobile vs desktop
 (`navigator.userAgentData.mobile`, mobile user agent, or touch + width <= 820),
@@ -65,5 +67,5 @@ node test/mid.test.js
 Set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (same account as dodo-link).
 
 ```bash
-npx wrangler@4 pages deploy site --project-name fairemail-link --branch main
+npx wrangler@4 pages deploy site --project-name multiemail-link --branch main
 ```
