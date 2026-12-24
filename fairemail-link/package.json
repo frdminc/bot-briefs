@@ -1,0 +1,6 @@
+{
+  "name": "fairemail-link",
+  "private": true,
+  "description": "Static https redirect page for FairEmail mid: deep links",
+  "scripts": { "test": "node test/mid.test.js" }
+}

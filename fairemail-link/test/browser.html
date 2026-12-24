@@ -1,0 +1,43 @@
+<!DOCTYPE html><html><body><pre id="out"></pre>
+<iframe id="f" style="width:400px;height:800px"></iframe>
+<script>
+const B = "https://fairemail-link.pages.dev";
+const cases = [
+ ["path", "/m/test%40example.com", "mid:test%40example.com", "<test@example.com>", null],
+ ["path angles + gmail", "/m/%3Ctest%40example.com%3E?th=193a1b2c3d4e5f60&account=user@example.com", "mid:test%40example.com", "<test@example.com>", "https://mail.google.com/mail/?authuser=user%40example.com#all/193a1b2c3d4e5f60"],
+ ["query", "/?mid=%3Ctest%40example.com%3E", "mid:test%40example.com", "<test@example.com>", null],
+ ["double encoded", "/m/%253Ctest%2540example.com%253E", "mid:test%40example.com", "<test@example.com>", null],
+ ["th only", "/m/test%40example.com?th=193a1b2c3d4e5f60", "mid:test%40example.com", "<test@example.com>", "https://mail.google.com/mail/#all/193a1b2c3d4e5f60"],
+ ["landing", "/", null, null, null],
+ ["xss script", "/m/%3Cscript%3Ealert(1)%3C%2Fscript%3E", null, null, null],
+ ["xss js scheme", "/?mid=javascript%3Aalert(1)", null, null, null],
+ ["xss img", "/m/%22%3E%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E%40x.com", null, null, null],
+ ["xss th/account", "/m/test%40example.com?th=%3Cscript%3E&account=%22%3E%3Csvg%20onload%3Dalert(1)%3E", "mid:test%40example.com", "<test@example.com>", null],
+ ["quote in mid", "/m/%22%3E%3Csvg%20onload%3Dalert(1)%3E%40x.com?th=193a1b2c3d4e5f60", "mid:%22%3E%3Csvg%20onload%3Dalert(1)%3E%40x.com", "<\"><svg onload=alert(1)>@x.com>", "https://mail.google.com/mail/#all/193a1b2c3d4e5f60"],
+];
+let i = 0, pass = 0, fail = 0; const out = [];
+const f = document.getElementById("f");
+function next() {
+  if (i >= cases.length) { document.getElementById("out").textContent = out.join("\n") + "\nBROWSER " + pass + " passed, " + fail + " failed"; return; }
+  f.src = B + cases[i][1] + (cases[i][1].includes("?") ? "&" : "?") + "_cb=" + Date.now();
+  setTimeout(check, 2500);
+}
+function check() {
+  const [name, url, uri, text, gmail] = cases[i];
+  let msg = "";
+  try {
+    const d = f.contentDocument;
+    const open = d.getElementById("open"), bad = d.getElementById("bad"), usage = d.getElementById("usage");
+    const injected = d.querySelectorAll("script:not([src]), img[onerror], svg[onload]").length;
+    const btn = d.getElementById("open-btn").getAttribute("href");
+    const shown = !open.hidden, isBad = !bad.hidden, isUsage = !usage.hidden;
+    const midText = d.getElementById("mid-text").textContent;
+    const g = d.getElementById("gmail-wrap").hidden ? null : d.getElementById("gmail-btn").getAttribute("href");
+    const ok = injected === 0 && (uri ? (shown && btn === uri && midText === text && g === gmail) : (!shown && (isBad || isUsage) && !btn));
+    if (ok) pass++; else fail++;
+    msg = (ok ? "PASS " : "FAIL ") + name + " | open=" + shown + " bad=" + isBad + " usage=" + isUsage + " href=" + btn + " text=" + midText + " gmail=" + g + " injected=" + injected;
+  } catch (e) { fail++; msg = "FAIL " + name + " " + e; }
+  out.push(msg); i++; next();
+}
+next();
+<\/script></body></html>

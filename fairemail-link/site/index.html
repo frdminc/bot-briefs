@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <title>Open in FairEmail</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #eef3f8; --card: #ffffff; --fg: #10202e; --muted: #4d6070;
+      --blue: #1565c0; --blue-press: #0d47a1; --teal: #0288d1;
+      --border: #d5e0ea; --code-bg: #f1f5f9; --err: #b3261e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1620; --card: #122433; --fg: #e8f0f7; --muted: #9fb3c4;
+        --blue: #1e88e5; --blue-press: #42a5f5; --teal: #4fc3f7;
+        --border: #23405a; --code-bg: #0d1c29; --err: #ff8a80;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; min-height: 100dvh;
+      display: grid; place-items: center; padding: 1.25rem;
+      font: 17px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg); color: var(--fg);
+    }
+    main {
+      width: 100%; max-width: 30rem; background: var(--card);
+      border: 1px solid var(--border); border-radius: 20px;
+      padding: 1.75rem 1.5rem; box-shadow: 0 10px 30px rgba(10, 40, 70, 0.10);
+      text-align: center;
+    }
+    .logo { width: 64px; height: 64px; margin: 0 auto 0.75rem; display: block; }
+    h1 { font-size: 1.35rem; margin: 0 0 0.5rem; font-weight: 700; }
+    p { margin: 0.5rem 0; }
+    .muted { color: var(--muted); font-size: 0.95rem; }
+    .mid-row { display: flex; gap: 0.5rem; align-items: stretch; margin: 1rem 0 1.25rem; }
+    code.mid {
+      flex: 1; min-width: 0; text-align: left; padding: 0.6rem 0.75rem;
+      background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px;
+      font: 0.9rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      overflow-wrap: anywhere; word-break: break-all;
+    }
+    button.copy {
+      border: 1px solid var(--border); background: var(--code-bg); color: var(--fg);
+      border-radius: 10px; padding: 0 0.9rem; font: inherit; font-size: 0.9rem; cursor: pointer;
+    }
+    a.btn {
+      display: block; width: 100%; text-decoration: none; border-radius: 14px;
+      padding: 1.1rem 1rem; font-size: 1.35rem; font-weight: 700; margin: 0.6rem 0;
+    }
+    a.primary { background: var(--blue); color: #fff; box-shadow: 0 4px 14px rgba(21, 101, 192, 0.35); }
+    a.primary:active { background: var(--blue-press); }
+    a.secondary { background: transparent; color: var(--teal); border: 2px solid var(--teal); font-size: 1.05rem; padding: 0.8rem 1rem; }
+    a:focus-visible, button:focus-visible { outline: 3px solid var(--teal); outline-offset: 2px; }
+    .error { color: var(--err); font-weight: 600; }
+    .usage { text-align: left; }
+    .usage code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88em; overflow-wrap: anywhere; }
+    .alt { margin-top: 0.25rem; font-size: 0.9rem; }
+    .alt a { color: var(--muted); }
+    a.btn.disabled { background: var(--code-bg); color: var(--muted); border: 2px dashed var(--border); box-shadow: none; cursor: not-allowed; opacity: 0.75; }
+    .btn-note { margin: -0.3rem 0 0.6rem; font-size: 0.85rem; color: var(--muted); }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <main>
+    <img class="logo" src="/favicon.svg" alt="" width="64" height="64">
+
+    <section id="usage" hidden>
+      <h1>FairEmail link</h1>
+      <div class="usage muted">
+        <p>Opens an email in the FairEmail Android app by its RFC 5322 <code>Message-ID</code>.</p>
+        <p>Path form:<br><code>/m/&lt;url-encoded-message-id&gt;</code></p>
+        <p>Query form:<br><code>/?mid=&lt;url-encoded-message-id&gt;</code></p>
+        <p>Optional Gmail fallback:<br><code>&amp;th=&lt;gmail-thread-hex&gt;&amp;account=&lt;email&gt;</code></p>
+        <p>Surrounding <code>&lt; &gt;</code> are stripped automatically.</p>
+        <p><strong>Email client picker (choose Dodosend, Desktop Gmail, FairEmail or Mobile Gmail):</strong><br>
+          <code>/e/?th=&lt;gmail-thread-hex&gt;&amp;account=&lt;email&gt;&amp;mid=&lt;url-encoded-message-id&gt;</code><br>
+          <code>/?th=&lt;gmail-thread-hex&gt;&amp;account=&lt;email&gt;&amp;mid=&lt;url-encoded-message-id&gt;</code><br>
+          <code>mid</code> is optional.</p>
+        <p>Smart Gmail thread link (mobile or desktop Gmail, detected automatically):<br>
+          <code>/g/&lt;gmail-thread-hex&gt;?account=&lt;email&gt;</code><br>
+          <code>/g/?th=&lt;gmail-thread-hex&gt;&amp;account=&lt;email&gt;</code></p>
+      </div>
+    </section>
+
+    <section id="bad" hidden>
+      <h1>Can't open this link</h1>
+      <p class="error" id="bad-reason"></p>
+      <p class="muted" id="bad-hint">The link needs a valid email <code>Message-ID</code>, like <code>abc123@example.com</code>.</p>
+      <p id="bad-gmail-wrap" hidden><a class="btn secondary" id="bad-gmail" rel="noreferrer">Open in Gmail instead</a></p>
+    </section>
+
+    <section id="open" hidden>
+      <h1>Open in FairEmail</h1>
+      <div class="mid-row">
+        <code class="mid" id="mid-text"></code>
+        <button class="copy" id="copy-btn" type="button" aria-label="Copy Message-ID">Copy</button>
+      </div>
+      <a class="btn primary" id="open-btn" rel="noreferrer">Open in FairEmail</a>
+      <p class="muted" id="hint">If nothing happened, tap the button above.</p>
+      <p id="gmail-wrap" hidden><a class="btn secondary" id="gmail-btn" rel="noreferrer">Open in Gmail</a></p>
+      <p class="alt" id="gmail-alt-wrap" hidden><a id="gmail-alt" rel="noreferrer">Open in Mobile Gmail instead</a></p>
+    </section>
+
+    <section id="gmail" hidden>
+      <h1>Open in Gmail</h1>
+      <div class="mid-row">
+        <code class="mid" id="g-th"></code>
+      </div>
+      <p class="muted" id="g-account-row" hidden>Account: <code id="g-account"></code></p>
+      <a class="btn secondary" id="gm-mobile" rel="noreferrer">Open in Mobile Gmail</a>
+      <a class="btn secondary" id="gm-desktop" rel="noreferrer">Open in Desktop Gmail</a>
+      <p class="muted" id="g-detected"></p>
+    </section>
+    <section id="picker" hidden>
+      <h1>Open email in…</h1>
+      <div class="mid-row">
+        <code class="mid" id="p-th"></code>
+      </div>
+      <p class="muted" id="p-account-row" hidden>Account: <code id="p-account"></code></p>
+      <a class="btn primary" id="pk-dodosend" rel="noreferrer">Dodosend</a>
+      <a class="btn primary" id="pk-desktop" rel="noreferrer">Desktop Gmail</a>
+      <a class="btn primary" id="pk-fairemail" rel="noreferrer">FairEmail</a>
+      <p class="btn-note" id="pk-fairemail-note" hidden></p>
+      <a class="btn primary" id="pk-mobile" rel="noreferrer">Mobile Gmail</a>
+    </section>
+  </main>
+  <script src="/mid.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

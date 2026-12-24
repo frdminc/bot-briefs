@@ -1,0 +1,9 @@
+/m    /index.html  200
+/m/   /index.html  200
+/m/*  /index.html  200
+/g    /index.html  200
+/g/   /index.html  200
+/g/*  /index.html  200
+/e    /index.html  200
+/e/   /index.html  200
+/e/*  /index.html  200
