@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
 """ref-append [--dir DIR] [--in-place] <BOT> [FILE|-]
 
-Appends ONE fresh "Ref: <BOT>-<x> <yyyy-mm-dd_hh:mm:ss am/pm>" line (timestamp
-in America/New_York, rule of 2026-12-20) to the end of a post and prints the
-finished text.
+Appends ONE fresh backtick-wrapped "`Ref: <BOT>-<x> <yyyy-mm-dd_hh:mm:ssam/pm>`"
+line (Markdown inline code, rule of 2026-12-23; timestamp in America/New_York,
+rule of 2026-12-20) to the end of a post and prints the finished text.
 
 Reads FILE (or stdin if FILE is omitted or "-"). Uses /home/box/bin/ref, so the
 same global base-36 counter and lock. --dir and the REFS_DIR environment
 variable are forwarded to ref (the flag wins) so tests can use a throwaway copy.
 
 Refuses (exit 2, nothing consumed) if the text is empty or its last non-blank
-line already is a Ref line, so a post can only get one. With --in-place FILE,
+line already is a Ref line (plain or backtick-wrapped, with or without a
+timestamp), so a post can only get one. With --in-place FILE,
 rewrites FILE with the result as well as printing it (atomic replace).
 """
 import os, re, subprocess, sys, tempfile
 
-REF_TS = r"\d{4}-\d{2}-\d{2}_(?:0[1-9]|1[0-2]):[0-5]\d:[0-5]\d (?:am|pm)"
-REF_RE = re.compile(r"^\s*Ref:\s*[A-Z0-9]+-[0-9a-z]+(?:\s+" + REF_TS + r")?\s*$")
-# Output of the current ref: must carry the timestamp.
-REF_NEW_RE = re.compile(r"^\s*Ref:\s*[A-Z0-9]+-[0-9a-z]+\s+" + REF_TS + r"\s*$")
+REF_TS_ANY = r"\d{4}-\d{2}-\d{2}_(?:0[1-9]|1[0-2]):[0-5]\d:[0-5]\d[ _]?(?:am|pm)"
+REF_TS = r"\d{4}-\d{2}-\d{2}_(?:0[1-9]|1[0-2]):[0-5]\d:[0-5]\d(?:am|pm)"
+# A Ref line, plain or wrapped in Markdown backticks (rule of 2026-12-23).
+REF_RE = re.compile(r"^\s*" + "`" + r"?\s*Ref:\s*[A-Z0-9]+-[0-9a-z]+(?:\s+" + REF_TS_ANY + r")?\s*" + "`" + r"?\s*$")
+# Output of the current ref: backtick-wrapped by default (--plain gives the bare
+# line, still accepted here) and must carry the timestamp.
+REF_NEW_RE = re.compile(r"^\s*" + "`" + r"?\s*Ref:\s*[A-Z0-9]+-[0-9a-z]+\s+" + REF_TS + r"\s*" + "`" + r"?\s*$")
 USAGE = "usage: ref-append [--dir DIR] [--in-place] <BOT> [FILE|-]"
 
 

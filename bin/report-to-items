@@ -19,6 +19,9 @@ def gmail_thread(url):
     m = re.search(r"https://(?:dodosend\.com|dodo-link\.pages\.dev)/t/([0-9a-fA-F]{16})(?:\?|$|#)", url)
     if m:
         return m.group(1).lower()
+    fe = fairemail_parts(url)
+    if fe and fe[0]:
+        return fe[0]
     if "mail.google.com" not in url:
         return None
     m = re.search(r"thread-f:(\d+)", url)
@@ -28,6 +31,68 @@ def gmail_thread(url):
     return m.group(1).lower() if m else None
 
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+FAIREMAIL_HOST = "fairemail-link.pages.dev"  # legacy picker host (still live for older links)
+# 2026-12-25 : new picker links use multiemail-link.pages.dev; both hosts are recognized.
+MULTIEMAIL_HOST = "multiemail-link.pages.dev"
+PICKER_HOSTS = frozenset({FAIREMAIL_HOST, MULTIEMAIL_HOST})
+
+def _clean_mid(raw):
+    from urllib.parse import unquote
+    if not raw:
+        return None
+    cur = raw.strip()
+    for _ in range(3):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    cur = cur.strip().lstrip("<").rstrip(">").strip()
+    if not cur or not re.fullmatch(r"[\x21-\x7e]+", cur) or "<" in cur or ">" in cur:
+        return None
+    at = cur.find("@")
+    if at <= 0 or at == len(cur) - 1 or cur.find("@", at + 1) != -1:
+        return None
+    return cur
+
+def fairemail_parts(url):
+    """(thread_id_or_None, message_id_or_None, is_picker) for multiemail-link.pages.dev or legacy
+    fairemail-link.pages.dev links, else None.
+
+    Picker (2026-12-23 later): /e/?th=<16hex>&account=<email>[&mid=<urlencoded-msgid>].
+    Legacy FairEmail redirect: /m/<urlencoded-msgid>, /?mid=, /m/?mid=, optional ?th=<16hex>.
+    """
+    from urllib.parse import urlsplit, parse_qs
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return None
+    if p.scheme.lower() != "https" or (p.hostname or "").lower() not in PICKER_HOSTS:
+        return None
+    q = parse_qs(p.query, keep_blank_values=True)
+    picker = p.path.rstrip("/") == "/e"
+    raw = None
+    m = re.fullmatch(r"/m/(.+?)/?", p.path)
+    if m:
+        raw = m.group(1)
+    elif (q.get("mid") or [""])[0]:
+        raw = q["mid"][0]
+    mid = _clean_mid(raw)
+    th = (q.get("th") or [""])[0].strip().lower()
+    tid = th if re.fullmatch(r"[0-9a-f]{16}", th) else None
+    if picker:
+        return (tid, mid, True) if tid else None
+    if not mid:
+        return None
+    return (tid, mid, False)
+
+def email_picker_url(tid, account=None, mid=None):
+    """Single email link: the 4-button picker (Dodosend, Desktop Gmail, FairEmail, Mobile Gmail)."""
+    from urllib.parse import quote
+    url = f"https://{MULTIEMAIL_HOST}/e/?th={tid}&account={account or default_account() or "user@example.com"}"
+    mid = _clean_mid(mid)
+    if mid:
+        url += "&mid=" + quote(mid, safe="")
+    return url
 _ACCOUNT_RE = re.compile(r"[?&]account=([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
 
 def default_account():
@@ -40,15 +105,19 @@ def dodosend_url(tid, account=None):
     return f"https://dodosend.com/t/{tid}?account={acct}" if acct else f"https://dodosend.com/t/{tid}"
 
 def gmail_web_url(tid, account=None):
+    # 2026-12-23: /mail/u/<email>/ returns Gmail 404 (code 6446); use ?authuser=<mailbox>.
     acct = account or default_account()
     if acct:
-        return f"https://mail.google.com/mail/u/{acct}/#all/{tid}"
-    return f"https://mail.google.com/mail/u/0/#all/{tid}"
+        return f"https://mail.google.com/mail/?authuser={acct}#all/{tid}"
+    return "https://mail.google.com/mail/u/0/#all/{tid}"
 
 _U_ACCT_RE = re.compile(r"mail\.google\.com/mail/u/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})/")
+_AUTHUSER_RE = re.compile(r"mail\.google\.com/mail/(?:mu/mp/\d+/)?\?(?:[^#]*&)?authuser=([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
 
 def account_from(url):
-    m = _ACCOUNT_RE.search(url) or _U_ACCT_RE.search(url)
+    from urllib.parse import unquote
+    url = unquote(url)  # accept %40-encoded mailboxes in ?authuser= / ?account=
+    m = _ACCOUNT_RE.search(url) or _U_ACCT_RE.search(url) or _AUTHUSER_RE.search(url)
     return m.group(1) if m else None
 
 def normalize_email_link(url, tid):
@@ -56,18 +125,31 @@ def normalize_email_link(url, tid):
     the 🍎/🤖 pair). Keep Gmail web links as Gmail web; turn legacy dodo-link / dodosend:// links into
     Dodosend https."""
     acct = account_from(url)
+    fe = fairemail_parts(url)
+    if fe:
+        if fe[2]:
+            return email_picker_url(tid, acct, fe[1])  # keep the single picker link (and its mid)
+        return url  # legacy FairEmail /m/ link: keep as written
     if "mail.google.com" in url:
+        from urllib.parse import urlsplit
+        if urlsplit(url).path.lower().startswith("/mail/mu/"):
+            # legacy 4-link format mobile Gmail link: keep it mobile
+            return f"https://mail.google.com/mail/mu/mp/111/?authuser={acct or default_account() or "user@example.com"}#cv/All%20Mail/{tid}"
         return gmail_web_url(tid, acct)
     return dodosend_url(tid, acct)
 
 
 EMAIL_LINK_LABEL = " "  # 2026-11-15: email links are [ ](dodosend) [ ](gmail web)
-_PAIR_LABELS = frozenset({"", "🍎", "🤖", "·"})  # older pair labels; .strip() of " " is ""
+EMAIL_PICKER_LABEL = "📬"  # 2026-12-25: the single picker link is [📬](multiemail-link...)
+_PAIR_LABELS = frozenset({"", "🍎", "🤖", "·", "📱", "📬"})  # older pair labels; .strip() of " " is ""
 _WORD_LABELS = frozenset({"gmail", "dodosend", "dodo", "email", "e-mail", "thread", "mail",
                           "macos", "mac", "android", "gmail web", "web"})
 
 def normalize_link_label(label, url):
     """Email thread links (Dodosend or Gmail) always get the single-space label; others keep theirs."""
+    fe = fairemail_parts(url)
+    if fe and fe[2]:
+        return EMAIL_PICKER_LABEL  # keep the 📬 label on picker links
     if gmail_thread(url):
         return EMAIL_LINK_LABEL
     return (label or "").strip()
@@ -76,6 +158,10 @@ def is_pair_label(label, url):
     """True when a link label is pair decoration (space, 🍎/🤖/·, or a word like Gmail) on a thread URL."""
     lab = (label or "").strip()
     return bool(gmail_thread(url)) and (lab in _PAIR_LABELS or lab.lower() in _WORD_LABELS)
+
+def email_picker_md(tid, account=None, mid=None):
+    """Markdown for one email: one 📬-labelled link to the 4-button picker (multiemail-link.pages.dev)."""
+    return f"[{EMAIL_PICKER_LABEL}]({email_picker_url(tid, account, mid)})"
 
 def email_pair_md(tid, account=None):
     """Markdown for one email: Dodosend then Gmail web, each with link text " "."""
@@ -135,12 +221,51 @@ def parse(md, year=None):
     seen = {}
     for r in rows:
         key = None
+        mids = {}
+        loose_mid = None
+        for l in r["links"]:
+            fe = fairemail_parts(l["url"])
+            if fe and fe[1]:
+                if fe[0]:
+                    mids.setdefault(fe[0], fe[1])
+                else:
+                    loose_mid = loose_mid or fe[1]
+        collapsed, order, groups = [], [], {}
         for l in r["links"]:
             t = gmail_thread(l["url"])
             if t:
                 l["url"] = normalize_email_link(l["url"], t)
                 if not key:
                     key = f"gmail:{t}"
+                if t not in groups:
+                    groups[t] = []
+                    order.append(t)
+                    collapsed.append(("t", t))
+                groups[t].append(l)
+            else:
+                collapsed.append(("l", l))
+        threads_in_row = list(order)
+        new_links = []
+        for kind, v in collapsed:
+            if kind == "l":
+                new_links.append(v)
+                continue
+            grp = groups[v]
+            picker = [g for g in grp if (fairemail_parts(g["url"]) or (None, None, False))[2]]
+            if picker:
+                # 2026-12-23 later: one email link per thread (the picker). Legacy pairs / 4-link sets fold into it.
+                acct = account_from(picker[0]["url"]) if picker else None
+                for g in grp:
+                    acct = acct or account_from(g["url"])
+                mid = mids.get(v) or (loose_mid if len(threads_in_row) == 1 else None)
+                new_links.append({"label": EMAIL_PICKER_LABEL, "url": email_picker_url(v, acct, mid)})
+            else:
+                new_links.extend(grp)  # legacy links stay as written (older briefs)
+        # drop leftover '·' separators from the 4-link chat format in the item text
+        r["item"] = re.sub(r"\s*(?:·\s*)+", " ", r["item"]).strip()
+        if r["details"]:
+            r["details"] = "\n".join(re.sub(r"[ \t]*(?:·[ \t]*)+", " ", d).strip() for d in r["details"].split("\n"))
+        r["links"] = new_links
         if not key:
             for l in r["links"]:
                 key = github_key(l["url"])
@@ -189,11 +314,11 @@ weird line
     gmail_canon = gmail_web_url("0123456789abcdef", acct)
     assert r[0]["links"][0]["url"] == gmail_canon, r[0]["links"]
     pair = parse("**Most urgent:** Reply to Mom about the form [🍎](https://dodosend.com/t/1a1c9eeab0afe2b4?account=t@example.com) [🤖](https://mail.google.com/mail/u/t@example.com/#all/1a1c9eeab0afe2b4)", 2026)[0]
-    assert [l["url"] for l in pair["links"]] == ["https://dodosend.com/t/1a1c9eeab0afe2b4?account=t@example.com", "https://mail.google.com/mail/u/t@example.com/#all/1a1c9eeab0afe2b4"], pair
+    assert [l["url"] for l in pair["links"]] == ["https://dodosend.com/t/1a1c9eeab0afe2b4?account=t@example.com", "https://mail.google.com/mail/?authuser=t@example.com#all/1a1c9eeab0afe2b4"], pair
     assert [l["label"] for l in pair["links"]] == [" ", " "] and pair["key"] == "gmail:1a1c9eeab0afe2b4"
     assert pair["item"] == "Reply to Mom about the form", pair
     # Space form (2026-11-15) and every older form (emoji, middle dot, word labels) end up as [ ]( ) [ ]( ).
-    d_url, g_url = "https://dodosend.com/t/1a1c9eeab0afe2b4?account=t@example.com", "https://mail.google.com/mail/u/t@example.com/#all/1a1c9eeab0afe2b4"
+    d_url, g_url = "https://dodosend.com/t/1a1c9eeab0afe2b4?account=t@example.com", "https://mail.google.com/mail/?authuser=t@example.com#all/1a1c9eeab0afe2b4"
     assert email_pair_md("1a1c9eeab0afe2b4", "t@example.com") == f"[ ]({d_url}) [ ]({g_url})"
     for dl, gl in [(" ", " "), ("🍎", "🤖"), ("·", "·"), ("Dodosend", "Gmail"), ("macOS", "Android"), ("Dodo", "Gmail web")]:
         px = parse(f"**Most urgent:** Reply to Mom [{dl}]({d_url}) [{gl}]({g_url}) today\n  - see [{dl}]({d_url}) [{gl}]({g_url})", 2026)[0]
@@ -225,6 +350,50 @@ weird line
     if os.path.exists(p):
         rr = parse(open(p, encoding="utf-8").read(), 2026)
         assert rr[0]["id"] == "0" and len({x["key"] for x in rr}) == len(rr)
+    # 2026-12-23: legacy /mail/u/<email>/ and /mail/u/0/ and new ?authuser= inputs all emit ?authuser=<mailbox>.
+    for src, want_acct in [
+        ("https://mail.google.com/mail/u/t@example.com/#all/1a1c9eeab0afe2b4", "t@example.com"),
+        ("https://mail.google.com/mail/u/0/#all/1a1c9eeab0afe2b4", "user@example.com"),
+        ("https://mail.google.com/mail/?authuser=t@example.com#all/1a1c9eeab0afe2b4", "t@example.com"),
+        ("https://mail.google.com/mail/?authuser=user%40example.com#all/1a1c9eeab0afe2b4", "user@example.com"),
+    ]:
+        got = parse(f"**Most urgent:** check [ ]({src})", 2026)[0]
+        assert [l["url"] for l in got["links"]] == [f"https://mail.google.com/mail/?authuser={want_acct}#all/1a1c9eeab0afe2b4"], (src, got)
+        assert got["key"] == "gmail:1a1c9eeab0afe2b4", got
+    # 2026-12-23 later: single email link to the 4-button picker.
+    PT = "1a167ecc95cd2ac1"
+    MID = "%3CC1D662E1-D6CF-43F1-B9F5-FD7FA1768AAC%40pkb.rocks%3E"
+    bare = MID.replace("%3C", "").replace("%3E", "")
+    pick = f"https://multiemail-link.pages.dev/e/?th={PT}&account=user@example.com&mid={bare}"
+    legacy_pick = pick.replace("multiemail-link", "fairemail-link")
+    assert email_picker_md(PT, None, "<C1D662E1-D6CF-43F1-B9F5-FD7FA1768AAC@pkb.rocks>") == f"[📬]({pick})"
+    # legacy fairemail-link picker input is recognized and re-emitted on multiemail-link, mid kept
+    one = parse(f"**Most urgent:** Reply to Pat [ ]({legacy_pick})", 2026)[0]
+    assert one["links"] == [{"label": "📬", "url": pick}] and one["key"] == f"gmail:{PT}", one
+    assert one["item"] == "Reply to Pat", one
+    # 2026-12-25: multiemail-link picker links are email threads; 📬 is decoration in item text
+    for lab in ("📬", " "):
+        mu = parse(f"**Most urgent:** Reply to Pat [{lab}]({pick}) today\n  - see [{lab}]({pick})", 2026)[0]
+        assert mu["links"] == [{"label": "📬", "url": pick}] and mu["key"] == f"gmail:{PT}", (lab, mu)
+        assert mu["item"] == "Reply to Pat today" and mu["details"] == "see", (lab, mu)
+    mu_nomid = parse(f"1.1 Clinic order [📬](https://multiemail-link.pages.dev/e/?th={PT}&account=t@example.com)", 2026)[0]
+    assert mu_nomid["key"] == f"gmail:{PT}" and mu_nomid["links"] == [{"label": "📬", "url": f"https://multiemail-link.pages.dev/e/?th={PT}&account=t@example.com"}], mu_nomid
+    # a legacy pair folded together with a multiemail picker becomes one 📬 picker link carrying the mid
+    fold = parse(f"**Most urgent:** Reply [ ]({d_url.replace('1a1c9eeab0afe2b4', PT)}) [📬]({pick})", 2026)[0]
+    assert fold["links"] == [{"label": "📬", "url": pick}] and fold["key"] == f"gmail:{PT}", fold
+    nomid = f"https://fairemail-link.pages.dev/e/?th={PT}&account=t@example.com"
+    four = (f"[ ](https://dodosend.com/t/{PT}?account=t@example.com) · [ ](https://mail.google.com/mail/?authuser=t@example.com#all/{PT})"
+            f" · [ ](https://fairemail-link.pages.dev/m/{MID}?th={PT}&account=t@example.com)"
+            f" · [📱](https://mail.google.com/mail/mu/mp/111/?authuser=t@example.com#cv/All%20Mail/{PT})")
+    f4 = parse(f"**Most urgent:** Reply to Pat {four}", 2026)[0]
+    assert [l["url"] for l in f4["links"]] == [f"https://dodosend.com/t/{PT}?account=t@example.com", f"https://mail.google.com/mail/?authuser=t@example.com#all/{PT}", f"https://fairemail-link.pages.dev/m/{MID}?th={PT}&account=t@example.com", f"https://mail.google.com/mail/mu/mp/111/?authuser=t@example.com#cv/All%20Mail/{PT}"], f4
+    assert f4["item"] == "Reply to Pat", f4
+    pr = parse(f"**Most urgent:** Reply to Mom [ ]({d_url}) [ ]({g_url}) today", 2026)[0]
+    assert [l["url"] for l in pr["links"]] == [d_url, g_url], pr  # legacy pair kept as written
+    lone = parse(f"**Most urgent:** check [ ]({g_url})", 2026)[0]
+    assert lone["links"] == [{"label": " ", "url": g_url}], lone
+    bad = parse("**Most urgent:** broken [ ](https://fairemail-link.pages.dev/e/)", 2026)[0]
+    assert bad["links"] == [{"label": "", "url": "https://fairemail-link.pages.dev/e/"}] or bad["key"].startswith("h:"), bad
     print("selftest ok")
 
 def main():

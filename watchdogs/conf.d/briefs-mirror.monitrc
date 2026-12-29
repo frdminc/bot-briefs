@@ -4,6 +4,14 @@
 check process briefs-mirror matching "briefs.mirror run"
     start program = "/home/box/agent-data/shared/watchdogs/bin/wd-svc start briefs-mirror" with timeout 20 seconds
     stop program  = "/home/box/agent-data/shared/watchdogs/bin/wd-svc stop briefs-mirror"
+    if does not exist then restart
+    if does not exist for 3 cycles then exec "/home/box/agent-data/shared/watchdogs/bin/wd-notify"
+        else if succeeded then exec "/home/box/agent-data/shared/watchdogs/bin/wd-notify"
+    if total memory usage > 500 MB for 5 cycles then restart
+    if total memory usage > 500 MB for 5 cycles then exec "/home/box/agent-data/shared/watchdogs/bin/wd-notify"
+        else if succeeded then exec "/home/box/agent-data/shared/watchdogs/bin/wd-notify"
+    if 5 restarts within 15 cycles then stop
+    if 5 restarts within 15 cycles then exec "/home/box/agent-data/shared/watchdogs/bin/wd-notify"
 
 # status.json is rewritten every 5 min by the daemon; a stale file means the daemon is wedged (e.g. after a box freeze).
 check file briefs-mirror-status with path /home/box/agent-data/shared/briefs-mirror/status.json

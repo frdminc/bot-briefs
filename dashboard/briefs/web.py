@@ -101,9 +101,9 @@ def email_link_icon(url: Any) -> Markup:
         return Markup("")
     info = EMAIL_LINK_KINDS[kind]
     return Markup(
-        '<img class="email-fav" src="/static/{icon}" alt="{name}" title="{name}" '
+        '<img class="email-fav email-fav-{kind}" src="/static/{icon}" alt="{name}" title="{name}" '
         'width="16" height="16" loading="lazy" decoding="async">'
-    ).format(icon=info["icon"], name=info["name"])
+    ).format(icon=info["icon"], name=info["name"], kind=kind)
 
 
 def _render_link_open(self: Any, tokens: Any, idx: int, options: Any, env: Any) -> str:

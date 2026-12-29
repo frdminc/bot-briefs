@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from typing import Any, Optional
-import os
 from urllib.parse import parse_qs, urlparse, urlsplit
 
 MONTHS = {
@@ -12,9 +12,14 @@ MONTHS = {
 }
 
 
-
 _SAFE_SCHEMES = ("http", "https", "mailto")
 
+def _default_gmail_account() -> str | None:
+    """Default mailbox for canonical email links; from BRIEFS_TODO_REVIEW_ACCOUNT (host TOML/env)."""
+    acct = os.environ.get("BRIEFS_TODO_REVIEW_ACCOUNT", "user@example.com").strip()
+    if acct and _EMAIL_RE.match(acct):
+        return acct
+    return None
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 _HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 _DODOSEND_SCHEME_RE = re.compile(
@@ -31,41 +36,43 @@ _DODOSEND_MD_RE = re.compile(
 )
 
 
-def _default_gmail_account() -> str | None:
-    """Account for canonical Dodosend links; from BRIEFS_TODO_REVIEW_ACCOUNT (host TOML/env)."""
-    acct = os.environ.get("BRIEFS_TODO_REVIEW_ACCOUNT", "user@example.com").strip()
-    if acct and _EMAIL_RE.match(acct):
-        return acct
-    return None
 
-
-
-def _account_from_query(query: str) -> str | None:
+def _account_from_query(query: str) -> Optional[str]:
     vals = (parse_qs(query, keep_blank_values=True).get("account") or [])
     if vals and _EMAIL_RE.match(vals[0]):
         return vals[0]
     return None
 
 
-def _account_from_gmail_path(path: str) -> str | None:
+def _account_from_gmail_path(path: str) -> Optional[str]:
+    """Legacy /mail/u/<email>/ form (2026-12-23: returns Gmail 404 code 6446)."""
     m = re.search(r"/mail/u/([^/]+)/", path or "")
     if m and _EMAIL_RE.match(m.group(1)):
         return m.group(1)
     return None
 
 
-def _resolved_account(account: str | None = None) -> str | None:
+def _account_from_gmail_authuser(query: str) -> Optional[str]:
+    """Current ?authuser=<email> form (2026-12-23)."""
+    vals = parse_qs(query or "", keep_blank_values=True).get("authuser") or []
+    if vals and _EMAIL_RE.match(vals[0]):
+        return vals[0]
+    return None
+
+
+def _resolved_account(account: Optional[str] = None) -> Optional[str]:
     if account and _EMAIL_RE.match(account):
         return account
     return _default_gmail_account()
 
 
-def parse_gmail_thread_ref(url: Any) -> tuple[str, str | None] | None:
+def parse_gmail_thread_ref(url: Any) -> Optional[tuple[str, Optional[str]]]:
     """Extract (thread_id, account_or_None) from accepted Gmail/Dodosend URL forms.
 
     Inputs: https://dodosend.com/t/<16hex>?account=..., legacy
     https://dodo-link.pages.dev/t/<16hex>, dodosend://thread/<16hex>, and
-    mail.google.com thread URLs (account taken from /mail/u/<email>/ when present).
+    mail.google.com thread URLs (account taken from ?authuser=<email>, or legacy
+    /mail/u/<email>/, when present).
     Search URLs are not thread refs.
     """
     if not isinstance(url, str):
@@ -78,24 +85,163 @@ def parse_gmail_thread_ref(url: Any) -> tuple[str, str | None] | None:
         return m.group(1).lower(), m.group(2)
     parsed = urlsplit(u)
     host = (parsed.hostname or "").lower()
+    if parsed.scheme.lower() == "https" and host in PICKER_HOSTS:
+        fe = parse_fairemail_link(u)
+        if fe and fe[0]:
+            return fe[0], fe[2]
+        return None
     if parsed.scheme.lower() == "https" and host in {"dodosend.com", "dodo-link.pages.dev"}:
         pm = re.fullmatch(r"/t/([0-9a-fA-F]{16})", parsed.path)
         if pm:
             return pm.group(1).lower(), _account_from_query(parsed.query)
         return None
     if "mail.google.com" in host:
-        acct = _account_from_gmail_path(parsed.path)
+        acct = _account_from_gmail_authuser(parsed.query) or _account_from_gmail_path(parsed.path)
         gm = _GMAIL_THREAD_FRAG_RE.match(parsed.fragment)
         if gm:
             return gm.group(2).lower(), acct
+        if is_gmail_mobile_path(parsed.path):
+            # Mobile Gmail web (2026-12-23): /mail/mu/mp/<n>/?authuser=<email>#cv/All%20Mail/<16hex>
+            from urllib.parse import unquote
+            mm = _GMAIL_MOBILE_FRAG_RE.match(unquote(parsed.fragment))
+            if mm:
+                return mm.group(1).lower(), acct
+            return None
         tf = re.search(r"thread-f:(\d+)", u)
         if tf:
             return format(int(tf.group(1)), "x"), acct
     return None
 
 
-def dodosend_thread_url(tid: str, account: str | None = None) -> str:
-    """Canonical Dodosend thread link: https://dodosend.com/t/<16hex> with optional ?account=<email>."""
+FAIREMAIL_HOST = "fairemail-link.pages.dev"  # legacy picker host (still live for older links)
+# 2026-12-25: new picker links use multiemail-link.pages.dev; both hosts are recognized.
+MULTIEMAIL_HOST = "multiemail-link.pages.dev"
+PICKER_HOSTS = frozenset({FAIREMAIL_HOST, MULTIEMAIL_HOST})
+_GMAIL_MOBILE_FRAG_RE = re.compile(r"^cv/[^/]*/([0-9a-fA-F]{16})$")
+_MID_RE = re.compile(r"^[\x21-\x7e]+$")
+
+
+def is_gmail_mobile_path(path: Any) -> bool:
+    return isinstance(path, str) and path.lower().startswith("/mail/mu/")
+
+
+def is_gmail_mobile_url(url: Any) -> bool:
+    if not isinstance(url, str):
+        return False
+    p = urlsplit(url.strip())
+    return "mail.google.com" in (p.hostname or "").lower() and is_gmail_mobile_path(p.path)
+
+
+def clean_message_id(raw: Any) -> Optional[str]:
+    """RFC 822 Message-ID without <> and whitespace, or None if missing/invalid (mirrors fairemail-link mid.js)."""
+    from urllib.parse import unquote
+    if not isinstance(raw, str):
+        return None
+    cur = raw.strip()
+    for _ in range(3):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    for _ in range(5):
+        nxt = cur.strip().lstrip("<").rstrip(">").strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    if not cur or len(cur) > 998 or not _MID_RE.match(cur) or "<" in cur or ">" in cur:
+        return None
+    at = cur.find("@")
+    if at <= 0 or at == len(cur) - 1 or cur.find("@", at + 1) != -1:
+        return None
+    return cur
+
+
+def parse_fairemail_link(url: Any) -> Optional[tuple[Optional[str], str, Optional[str]]]:
+    """(thread_id_or_None, message_id, account_or_None) for a valid multiemail-link.pages.dev or legacy
+    fairemail-link.pages.dev link, else None.
+
+    Forms: /m/<urlencoded-msgid>, /?mid=..., /m/?mid=...; optional ?th=<16hex>&account=<email>.
+    A link whose Message-ID is missing or invalid is not a usable FairEmail link (returns None).
+    """
+    if not isinstance(url, str):
+        return None
+    p = urlsplit(url.strip())
+    if p.scheme.lower() != "https" or (p.hostname or "").lower() not in PICKER_HOSTS:
+        return None
+    q = parse_qs(p.query, keep_blank_values=True)
+    picker = p.path.rstrip("/") == "/e"
+    raw = None
+    m = re.fullmatch(r"/m/(.+?)/?", p.path)
+    if m:
+        raw = m.group(1)
+    elif (q.get("mid") or [""])[0]:
+        raw = q["mid"][0]
+    mid = clean_message_id(raw)
+    th = (q.get("th") or [""])[0].strip().lower()
+    tid = th if _HEX16_RE.match(th) else None
+    if picker:
+        # 2026-12-23 (later) single email link: /e/?th=<16hex>&account=<email>[&mid=<msgid>].
+        # Needs a valid thread id; mid is optional (omitted when the RFC 822 Message-ID is unknown).
+        if not tid:
+            return None
+        return tid, (mid or ""), _account_from_query(p.query)
+    if not mid:
+        return None
+    return tid, mid, _account_from_query(p.query)
+
+
+def is_email_picker_url(url: Any) -> bool:
+    if not isinstance(url, str):
+        return False
+    p = urlsplit(url.strip())
+    return p.scheme.lower() == "https" and (p.hostname or "").lower() in PICKER_HOSTS and p.path.rstrip("/") == "/e"
+
+
+def email_picker_url(tid: str, account: Optional[str] = None, message_id: Optional[str] = None) -> str:
+    """Canonical single email link (2026-12-23 later): the 4-button picker
+    https://multiemail-link.pages.dev/e/?th=<16hex>&account=<email>[&mid=<urlencoded-msgid>]
+    (2026-12-25: multiemail-link.pages.dev replaced fairemail-link.pages.dev for new links)."""
+    from urllib.parse import quote
+    t = tid.strip().lower()
+    if not _HEX16_RE.match(t):
+        raise ValueError(f"invalid Gmail thread id: {tid!r}")
+    acct = _resolved_account(account)
+    url = f"https://{MULTIEMAIL_HOST}/e/?th={t}" + (f"&account={acct}" if acct else "")
+    mid = clean_message_id(message_id) if message_id else None
+    if mid:
+        # Canonical format: Message-ID without < > before URL-encoding (no %3C/%3E).
+        url += "&mid=" + quote(mid, safe="")
+    return url
+
+
+def fairemail_url(message_id: str, tid: Optional[str] = None, account: Optional[str] = None) -> str:
+    """Canonical FairEmail link: https://fairemail-link.pages.dev/m/<%40-encoded msgid>?th=<16hex>&account=<email>."""
+    from urllib.parse import quote
+    mid = clean_message_id(message_id)
+    if not mid:
+        raise ValueError(f"invalid RFC 822 Message-ID: {message_id!r}")
+    url = f"https://{FAIREMAIL_HOST}/m/{quote('<' + mid + '>', safe='')}"
+    params = []
+    if tid and _HEX16_RE.match(tid.strip()):
+        params.append(f"th={tid.strip().lower()}")
+    _acct = _resolved_account(account)
+    if _acct:
+        params.append(f"account={_acct}")
+    return url + ("?" + "&".join(params) if params else "")
+
+
+def gmail_mobile_url(tid: str, account: Optional[str] = None) -> str:
+    """Canonical mobile Gmail web thread link (opens the full thread in Android Chrome)."""
+    t = tid.strip().lower()
+    if not _HEX16_RE.match(t):
+        raise ValueError(f"invalid Gmail thread id: {tid!r}")
+    acct = _resolved_account(account)
+    q = f"?authuser={acct}" if acct else ""
+    return f"https://mail.google.com/mail/mu/mp/111/{q}#cv/All%20Mail/{t}"
+
+
+def dodosend_thread_url(tid: str, account: Optional[str] = None) -> str:
+    """Canonical Dodosend thread link: https://dodosend.com/t/<16hex>?account=<email>."""
     t = tid.strip().lower()
     if not _HEX16_RE.match(t):
         raise ValueError(f"invalid Gmail thread id: {tid!r}")
@@ -105,14 +251,17 @@ def dodosend_thread_url(tid: str, account: str | None = None) -> str:
     return f"https://dodosend.com/t/{t}"
 
 
-def gmail_web_url(tid: str, account: str | None = None) -> str:
-    """Canonical Gmail web thread link: https://mail.google.com/mail/u/<email-or-0>/#all/<16hex>."""
+def gmail_web_url(tid: str, account: Optional[str] = None) -> str:
+    """Canonical Gmail web thread link: https://mail.google.com/mail/?authuser=<email>#all/<16hex>.
+
+    2026-12-23: /mail/u/<email>/ returns Gmail Temporary Error 404 (code 6446).
+    """
     t = tid.strip().lower()
     if not _HEX16_RE.match(t):
         raise ValueError(f"invalid Gmail thread id: {tid!r}")
     acct = _resolved_account(account)
     if acct:
-        return f"https://mail.google.com/mail/u/{acct}/#all/{t}"
+        return f"https://mail.google.com/mail/?authuser={acct}#all/{t}"
     return f"https://mail.google.com/mail/u/0/#all/{t}"
 
 
@@ -124,17 +273,55 @@ def is_canonical_dodosend_url(url: Any) -> bool:
 
 
 def rewrite_gmail_link_for_display(url: Any) -> str:
-    """Keep Gmail web thread links as Gmail web; rewrite legacy dodo-link / dodosend:// to Dodosend https."""
+    """Keep Gmail web thread links as Gmail web; rewrite legacy dodo-link / dodosend:// to Dodosend https.
+
+    Gmail thread links (legacy /mail/u/0/, /mail/u/<email>/, or ?authuser=) are emitted as
+    https://mail.google.com/mail/?authuser=<email>#all/<tid> (2026-12-23). Other Gmail links
+    (search, drafts, ...) in /mail/u/<email>/ or /mail/u/<n>/ form are rewritten to ?authuser= too.
+    """
     if not isinstance(url, str):
         return url
     u = url.strip()
     ref = parse_gmail_thread_ref(u)
     if not ref:
-        return u
+        return _rewrite_legacy_gmail_u_path(u)
     tid, acct = ref
+    if is_email_picker_url(u):
+        fe = parse_fairemail_link(u)
+        return email_picker_url(fe[0], fe[2], fe[1]) if fe else u
+    fe = parse_fairemail_link(u)
+    if fe:
+        return fairemail_url(fe[1], fe[0], fe[2])
+    if is_gmail_mobile_url(u):
+        return gmail_mobile_url(tid, acct)
     if "mail.google.com" in u:
         return gmail_web_url(tid, acct)
     return dodosend_thread_url(tid, acct)
+
+
+_LEGACY_GMAIL_U_EMAIL_RE = re.compile(r"^(https://mail\.google\.com)/mail/u/([^/?#]+)/?(.*)$", re.I)
+
+
+def _rewrite_legacy_gmail_u_path(u: str) -> str:
+    """Rewrite non-thread Gmail links using /mail/u/<email>/ to /mail/?authuser=<email> (2026-12-23)."""
+    m = _LEGACY_GMAIL_U_EMAIL_RE.match(u)
+    if not m:
+        return u
+    from urllib.parse import unquote
+    acct = unquote(m.group(2))
+    if not _EMAIL_RE.match(acct):
+        if not acct.isdigit():
+            return u
+        acct = _default_gmail_account()  # /mail/u/0/: folder link; use the default mailbox via ?authuser=
+    rest = m.group(3)
+    frag = ""
+    if "#" in rest:
+        rest, frag = rest.split("#", 1)
+        frag = "#" + frag
+    query = rest[1:] if rest.startswith("?") else ""
+    parts = [p for p in query.split("&") if p and not p.startswith("authuser=")]
+    q = "&".join(([f"authuser={acct}"] if acct else []) + parts)
+    return f"{m.group(1)}/mail/" + (f"?{q}" if q else "") + frag
 
 
 def is_safe_url(url: Any) -> bool:
@@ -179,16 +366,27 @@ def filter_safe_links(links: Any) -> list[dict[str, str]]:
 # text is a single regular space, Dodosend first then Gmail web. The web dashboard
 # shows the vendored Dodosend and Gmail favicons instead (see email_link_kind).
 EMAIL_LINK_LABEL = " "
+# 2026-12-25: the single picker link is shown as [📬](...).
+EMAIL_PICKER_LABEL = "📬"
 # Older pair labels (2026-11-14 emoji pair, · fallback); accepted and rewritten to a space.
 EMAIL_LEGACY_PAIR_LABELS = frozenset({"🍎", "🤖", "·"})
+# 2026-12-23 4-link format: the mobile Gmail link text is 📱.
+EMAIL_MOBILE_LINK_LABEL = "📱"
 # Word labels we never emit for a thread pair; incoming ones are rewritten.
 EMAIL_PAIR_WORD_LABELS = frozenset({
     "gmail", "dodosend", "dodo", "email", "thread", "mail", "e-mail",
     "macos", "mac", "android", "gmail web", "web",
+    "fairemail", "fair email", "mobile", "mobile gmail", "gmail mobile", "desktop", "desktop gmail",
 })
+# 2026-12-23: compact 4-link email format, in this order:
+#   1 Dodosend, 2 Desktop Gmail, 3 FairEmail (only when the RFC 822 Message-ID is known), 4 Mobile Gmail.
+EMAIL_LINK_ORDER = ("dodosend", "gmail", "fairemail", "gmail_mobile")
 EMAIL_LINK_KINDS = {
     "dodosend": {"name": "Dodosend", "icon": "favicon-dodosend.png"},
-    "gmail": {"name": "Gmail", "icon": "favicon-gmail.png"},
+    "gmail": {"name": "Gmail (desktop)", "icon": "favicon-gmail.png"},
+    "fairemail": {"name": "FairEmail", "icon": "favicon-fairemail.png"},
+    "picker": {"name": "Email (choose app)", "icon": "favicon-fairemail.png"},
+    "gmail_mobile": {"name": "Gmail (mobile)", "icon": "favicon-gmail-mobile.svg"},
 }
 
 
@@ -197,7 +395,7 @@ def is_email_pair_label(label: object) -> bool:
     if not isinstance(label, str):
         return False
     lab = label.strip()
-    return lab == "" or lab in EMAIL_LEGACY_PAIR_LABELS
+    return lab == "" or lab in EMAIL_LEGACY_PAIR_LABELS or lab == EMAIL_MOBILE_LINK_LABEL or lab == EMAIL_PICKER_LABEL
 
 
 def is_email_pair_word_label(label: object) -> bool:
@@ -205,15 +403,28 @@ def is_email_pair_word_label(label: object) -> bool:
     return isinstance(label, str) and label.strip().lower() in EMAIL_PAIR_WORD_LABELS
 
 
-def email_link_kind(url: Any) -> str | None:
-    """'dodosend' or 'gmail' for a Gmail thread link (any accepted form), else None."""
-    if not isinstance(url, str) or not parse_gmail_thread_ref(url):
+def email_link_kind(url: Any) -> Optional[str]:
+    """'dodosend', 'gmail' (desktop), 'fairemail' or 'gmail_mobile' for an email thread link, else None."""
+    if not isinstance(url, str):
         return None
-    host = (urlsplit(url.strip()).hostname or "").lower()
-    return "gmail" if "mail.google.com" in host else "dodosend"
+    u = url.strip()
+    host = (urlsplit(u).hostname or "").lower()
+    if host in PICKER_HOSTS:
+        if not parse_fairemail_link(u):
+            return None
+        return "picker" if is_email_picker_url(u) else "fairemail"
+    if not parse_gmail_thread_ref(u):
+        return None
+    if "mail.google.com" in host:
+        return "gmail_mobile" if is_gmail_mobile_url(u) else "gmail"
+    return "dodosend"
 
 
-def _thread_id_from_item_key(item_key: Any) -> str | None:
+# Truncated decimal thread-f ids: 16 decimal digits starting with 18 (real Gmail hex ids from that era contain a-f).
+_TRUNCATED_DECIMAL_RE = re.compile(r"18[0-9]{14}")
+
+
+def _thread_id_from_item_key(item_key: Any) -> Optional[str]:
     if not isinstance(item_key, str):
         return None
     m = re.fullmatch(r"gmail:([0-9a-fA-F]{16})", item_key.strip())
@@ -221,33 +432,54 @@ def _thread_id_from_item_key(item_key: Any) -> str | None:
 
 
 def ensure_email_link_pair(links: Any, item_key: Any = None) -> list[dict[str, str]]:
-    """Ensure each known Gmail thread is a Dodosend then Gmail web pair, link text " ".
+    """Ensure each known Gmail thread is ONE compact email link (2026-12-23 later choice):
 
-    Email links are a pair, Dodosend first then Gmail web, each with a single-space
-    label (2026-11-15); older 🍎/🤖/·/word labels are rewritten and templates draw
-    favicons. Legacy dodo-link /
-    dodosend:// URLs become Dodosend https. Gmail #search/ links are kept only
-    when no thread id is known. A gmail:<16hex> item_key synthesizes the pair
-    even when no links are stored. Other (non-thread) links are preserved after
-    the pair.
+    the 4-button picker https://multiemail-link.pages.dev/e/?th=<16hex>&account=<email>[&mid=<msgid>],
+    label "📬". Buttons on the picker page, in order: Dodosend, Desktop Gmail, FairEmail, Mobile Gmail.
+    &mid= is included only when a valid RFC 822 Message-ID is known for that thread (from a stored
+    picker link or a legacy FairEmail /m/ link); otherwise it is omitted.
+    Legacy Dodosend / Gmail (desktop or mobile) / FairEmail links in older briefs are recognized and
+    folded into the single picker link. Legacy dodo-link / dodosend:// URLs are accepted.
+    Gmail #search/ links are kept only when no thread id is known.
+    A gmail:<16hex> item_key synthesizes the picker link even when no links are stored.
+    Broken fairemail-link URLs (no valid thread id / Message-ID) are dropped, never emitted.
+    Other (non-thread) links are preserved after the email links.
+    (Name kept for callers; it used to emit the Dodosend + Gmail pair.)
     """
     raw = [l for l in (links or []) if isinstance(l, dict) and isinstance(l.get("url"), str)]
-    tids: list[tuple[str, str | None]] = []
-    seen: set[str] = set()
+    tids: list[str] = []
+    accts: dict[str, Optional[str]] = {}
+    mids: dict[str, str] = {}
+    loose_mids: list[tuple[str, Optional[str]]] = []  # legacy FairEmail /m/ links without th=
+    decimal_prefixes: set[str] = set()  # first 16 digits of any thread-f:<decimal> ids in the links
     others: list[dict[str, str]] = []
     searches: list[dict[str, str]] = []
 
-    def _add_tid(tid: str, acct: str | None) -> None:
+    def _add_tid(tid: str, acct: Optional[str]) -> None:
         t = tid.strip().lower()
         if not _HEX16_RE.match(t):
             return
-        if t in seen:
-            return
-        seen.add(t)
-        tids.append((t, _resolved_account(acct)))
+        if t not in accts:
+            tids.append(t)
+            accts[t] = acct if (acct and _EMAIL_RE.match(acct)) else None
+        elif not accts[t] and acct and _EMAIL_RE.match(acct):
+            accts[t] = acct
 
     for l in raw:
         u = l["url"].strip()
+        for _tf in re.findall(r"thread-f:(\d{17,})", u):
+            decimal_prefixes.add(_tf[:16])
+        fe = parse_fairemail_link(u)
+        if fe:
+            if fe[0]:
+                _add_tid(fe[0], fe[2])
+                if fe[1]:
+                    mids.setdefault(fe[0], fe[1])
+            elif fe[1]:
+                loose_mids.append((fe[1], fe[2]))
+            continue
+        if (urlsplit(u).hostname or "").lower() in PICKER_HOSTS:
+            continue  # broken picker URL: drop
         ref = parse_gmail_thread_ref(u)
         if ref:
             _add_tid(ref[0], ref[1])
@@ -268,10 +500,24 @@ def ensure_email_link_pair(links: Any, item_key: Any = None) -> list[dict[str, s
     if key_tid:
         _add_tid(key_tid, None)
 
+    # Old briefs stored truncated decimal Gmail thread-f:<decimal> ids (first 16 digits,
+    # e.g. gmail:1873137137417478) as item keys; those render an extra broken picker link
+    # next to the real hex thread. Drop such all-decimal 18... ids when another thread is known.
+    decimal_candidates = {
+        t for t in tids
+        if _TRUNCATED_DECIMAL_RE.fullmatch(t) and (t == key_tid or t in decimal_prefixes)
+    }
+    if decimal_candidates and any(t not in decimal_candidates for t in tids):
+        tids = [t for t in tids if t not in decimal_candidates]
+
+    if loose_mids and len(tids) == 1:
+        mids.setdefault(tids[0], loose_mids[0][0])
+        if not accts[tids[0]] and loose_mids[0][1]:
+            accts[tids[0]] = loose_mids[0][1]
+
     out: list[dict[str, str]] = []
-    for tid, acct in tids:
-        out.append({"label": EMAIL_LINK_LABEL, "url": dodosend_thread_url(tid, acct)})
-        out.append({"label": EMAIL_LINK_LABEL, "url": gmail_web_url(tid, acct)})
+    for tid in tids:
+        out.append({"label": EMAIL_PICKER_LABEL, "url": email_picker_url(tid, accts.get(tid), mids.get(tid))})
     if not tids:
         out.extend(searches)
     out.extend(others)
@@ -360,6 +606,17 @@ def extract_flags(line: str) -> set[str]:
     return flags
 
 
+# Markdown link with any label, including the empty/space labels of email links ([ ](...) , [](...)).
+_EMAIL_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^\)]+)\)")
+
+
+def _strip_link_separators(t: str) -> str:
+    """Drop the ' · ' separators of the 2026-12-23 4-link email format once the links are gone."""
+    t = re.sub(r"(?:\s*·\s*)+(?=\s|$)", " ", t)
+    t = re.sub(r"^\s*·\s*", "", t)
+    return t
+
+
 def clean_title(text: str) -> str:
     """Extract a clean, plain text title from an item's first sentence or clause (<=160 chars)."""
     # Replace markdown links [label](url) with label; email-pair labels (space, 🍎/🤖/·,
@@ -372,7 +629,8 @@ def clean_title(text: str) -> str:
             return ""
         return label
 
-    t = re.sub(r"\[([^\]]+)\]\(([^\)]+)\)", _md_link_label, text)
+    t = _EMAIL_MD_LINK_RE.sub(_md_link_label, text)
+    t = _strip_link_separators(t)
     # Remove markdown styling
     t = t.replace("**", "").replace("*", "").replace("`", "")
     # Remove flag tags like (new), (updated), (resolved), NEW:

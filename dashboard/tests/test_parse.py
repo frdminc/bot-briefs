@@ -116,6 +116,7 @@ def test_gmail_thread_urls_normalize_to_gmail_keys() -> None:
         f"dodosend://thread/{tid}",
         f"dodosend://thread/{tid}?account={account}",
     ]
+    gmail_canon = f"https://mail.google.com/mail/?authuser=user@example.com#all/{tid}"
     dodo_inputs = [
         canon,
         f"https://dodo-link.pages.dev/t/{tid}",
@@ -126,24 +127,38 @@ def test_gmail_thread_urls_normalize_to_gmail_keys() -> None:
         assert normalize_url(url) == key
         assert compute_item_key(f"1. See [t]({url}) please", "See t please") == key
     assert rewrite_gmail_link_for_display(f"https://mail.google.com/mail/u/0/#all/{tid}") == gmail_canon
+    # 2026-12-23: legacy /mail/u/<email>/ (Gmail 404 code 6446) and ?authuser= inputs -> ?authuser= form.
+    assert rewrite_gmail_link_for_display(f"https://mail.google.com/mail/u/other@example.com/#all/{tid}") == (
+        f"https://mail.google.com/mail/?authuser=other@example.com#all/{tid}"
+    )
+    assert rewrite_gmail_link_for_display(gmail_canon) == gmail_canon
+    assert rewrite_gmail_link_for_display(f"https://mail.google.com/mail/?authuser=other@example.com#all/{tid}") == (
+        f"https://mail.google.com/mail/?authuser=other@example.com#all/{tid}"
+    )
+    assert normalize_url(f"https://mail.google.com/mail/?authuser=other@example.com#all/{tid}") == key
+    assert normalize_url(f"https://mail.google.com/mail/u/other@example.com/#all/{tid}") == key
+    assert rewrite_gmail_link_for_display("https://mail.google.com/mail/u/other@example.com/#drafts") == (
+        "https://mail.google.com/mail/?authuser=other@example.com#drafts"
+    )
     for url in dodo_inputs:
         assert rewrite_gmail_link_for_display(url).startswith(f"https://dodosend.com/t/{tid}?account=")
     assert rewrite_gmail_link_for_display(canon) == canon
     search = "https://mail.google.com/mail/u/0/#search/from%3Aa%40b.com"
-    assert rewrite_gmail_link_for_display(search) == search
+    assert rewrite_gmail_link_for_display(search) == "https://mail.google.com/mail/?authuser=user@example.com#search/from%3Aa%40b.com"
     extracted = extract_links(f"see [x](dodosend://thread/{tid})")
     assert extracted[0]["url"] == f"dodosend://thread/{tid}"
     assert compute_item_key(f"see [x](dodosend://thread/{tid})", "see x") == key
 
+    mobile_canon = f"https://mail.google.com/mail/mu/mp/111/?authuser=user@example.com#cv/All%20Mail/{tid}"
     pair = ensure_email_link_pair([], key)
-    assert [l["url"] for l in pair] == [canon, gmail_canon]
-    assert [l["label"] for l in pair] == [" ", " "]
+    picker_canon = f"https://multiemail-link.pages.dev/e/?th={tid}&account=user@example.com"
+    assert [l["url"] for l in pair] == [picker_canon]
+    assert [l["label"] for l in pair] == ["📬"]
     pair2 = ensure_email_link_pair(
         [{"label": "thread", "url": f"https://dodosend.com/t/{tid}?account=other@example.com"}],
         "h:ignored",
     )
-    assert pair2[0]["url"] == f"https://dodosend.com/t/{tid}?account=other@example.com"
-    assert pair2[1]["url"] == f"https://mail.google.com/mail/u/other@example.com/#all/{tid}"
+    assert [l["url"] for l in pair2] == [f"https://multiemail-link.pages.dev/e/?th={tid}&account=other@example.com"]
     title = clean_title(
         f"Reply to Mom [🍎]({canon}) [🤖]({gmail_canon}) needs a reply"
     )
@@ -164,8 +179,8 @@ def test_gmail_thread_urls_normalize_to_gmail_keys() -> None:
             [{"label": d_lbl, "url": canon}, {"label": g_lbl, "url": gmail_canon}],
             key,
         )
-        assert [l["label"] for l in pair_x] == [" ", " "], (d_lbl, pair_x)
-        assert [l["url"] for l in pair_x] == [canon, gmail_canon]
+        assert [l["label"] for l in pair_x] == ["📬"], (d_lbl, pair_x)
+        assert [l["url"] for l in pair_x] == [picker_canon]
     assert email_link_kind(canon) == "dodosend" and email_link_kind(gmail_canon) == "gmail"
     assert email_link_kind(f"dodosend://thread/{tid}") == "dodosend"
     assert email_link_kind("https://mail.google.com/mail/u/0/#search/x") is None

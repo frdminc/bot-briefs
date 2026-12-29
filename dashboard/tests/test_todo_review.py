@@ -125,8 +125,12 @@ def test_no_dispatch_and_no_other_writes(env, monkeypatch):
 TID = "0123456789abcdef"
 CANON = f"https://dodosend.com/t/{TID}?account=user@example.com"
 CANON_OTHER = f"https://dodosend.com/t/{TID}?account=other@example.com"
-GMAIL = f"https://mail.google.com/mail/u/user@example.com/#all/{TID}"
-GMAIL_OTHER = f"https://mail.google.com/mail/u/other@example.com/#all/{TID}"
+GMAIL = f"https://mail.google.com/mail/?authuser=user@example.com#all/{TID}"
+GMAIL_OTHER = f"https://mail.google.com/mail/?authuser=other@example.com#all/{TID}"
+MOBILE = f"https://mail.google.com/mail/mu/mp/111/?authuser=user@example.com#cv/All%20Mail/{TID}"
+MOBILE_OTHER = f"https://mail.google.com/mail/mu/mp/111/?authuser=other@example.com#cv/All%20Mail/{TID}"
+PICKER = f"https://multiemail-link.pages.dev/e/?th={TID}&account=user@example.com"
+PICKER_OTHER = f"https://multiemail-link.pages.dev/e/?th={TID}&account=other@example.com"
 
 
 def test_todo_safe_url_guard():
@@ -157,11 +161,10 @@ def test_build_email_links_emits_dodosend_and_gmail_pair():
     for links in cases:
         out = tr.build_email_links(links, [])
         urls = [lk["url"] for lk in out]
-        assert len(out) == 2
-        assert [lk["kind"] for lk in out] == ["dodosend", "gmail"]
-        assert [lk["label"] for lk in out] == [" ", " "]
-        assert urls[0].startswith(f"https://dodosend.com/t/{TID}?account=")
-        assert urls[1].startswith("https://mail.google.com/mail/u/") and urls[1].endswith(f"/#all/{TID}")
+        assert len(out) == 1
+        assert [lk["kind"] for lk in out] == ["picker"]
+        assert [lk["label"] for lk in out] == ["📬"]
+        assert urls[0].startswith(f"https://multiemail-link.pages.dev/e/?th={TID}&account=")
         assert "dodosend://" not in "".join(urls)
 
     out = tr.build_email_links([search], [])
@@ -170,11 +173,11 @@ def test_build_email_links_emits_dodosend_and_gmail_pair():
 
     out = tr.build_email_links([f"https://mail.google.com/mail/u/0/#all/{TID}", search], [])
     urls = [lk["url"] for lk in out]
-    assert urls == [CANON, GMAIL]
+    assert urls == [PICKER]
     assert all(lk["kind"] != "gmail-search" for lk in out)
 
     out = tr.build_email_links([], [], row_extra={"thread_id": TID})
-    assert [lk["url"] for lk in out] == [CANON, GMAIL]
+    assert [lk["url"] for lk in out] == [PICKER]
 
 
 def test_refresh_stored_legacy_links_emits_pair():
@@ -184,8 +187,8 @@ def test_refresh_stored_legacy_links_emits_pair():
         {"kind": "gmail-search", "label": "Gmail search", "url": "https://mail.google.com/mail/u/0/#search/from%3Ax"},
     ]
     out = tr._refresh_stored_review_links(raw)
-    assert [lk["url"] for lk in out] == [CANON_OTHER, GMAIL_OTHER]
-    assert [lk["label"] for lk in out] == [" ", " "]
+    assert [lk["url"] for lk in out] == [PICKER_OTHER]
+    assert [lk["label"] for lk in out] == ["📬"]
 
 
 def test_owner_override(monkeypatch):

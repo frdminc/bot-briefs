@@ -37,7 +37,8 @@ Usage: change-hermes [--list] [--dry-run] [N] [--no-probe] [--config PATH]
   --skip-window HHMM-HHMM  exit 75 (skip) when the local time is inside the window (watchdogs:
               0458-0510, the home network's nightly reboot).
 
-Concurrency (every run, the box's included, executes on the Mac): --auto and any config-writing
+Concurrency (every run, remote boxes included, executes on the Hermes host configured by
+`site_hermes_host` in `inventory/group_vars/all.yml`): --auto and any config-writing
 run take an exclusive lock, the directory ~/.hermes/state/change-hermes.lock (mkdir is atomic on
 every filesystem; flock(1) is not on macOS). owner.json inside records pid, host and start time;
 the lock is stale, and is broken, when that pid is gone or the lock is older than 20 min (longer
@@ -48,10 +49,11 @@ Cooldown: a successful non-dry-run --auto writes ~/.hermes/state/change-hermes-a
 --auto within CHANGE_HERMES_AUTO_COOLDOWN_S (default 1800 s) only re-checks the current route
 (exit 0 usable / 10 not) instead of switching again.
 
-Remote use (off macOS without --config/HERMES_HOME, or --remote; e.g. the Grok Bot box): the script runs
-itself on the Mac over ssh (host alias CHANGE_HERMES_SSH, default `<mac-hermes-ssh-alias>`), whose
+Remote use (on any machine whose short hostname is not the Hermes host, without --config/HERMES_HOME, or
+with --remote; e.g. the other Mac or the Grok Bot box): the script runs itself on the Hermes host over ssh
+(host alias CHANGE_HERMES_SSH, default the Hermes host name), whose
 authorized_keys entry forces bin/change-hermes-ssh-gate (allows --check, --list, --auto
-[--dry-run] only). Exit 73 = busy (another run holds the Mac's lock). Exit 75 = Mac unreachable (laptop asleep/off): callers treat it as a skip.
+[--dry-run] only). Exit 73 = busy (another run holds the Hermes host's lock). Exit 75 = Hermes host unreachable (asleep/off): callers treat it as a skip.
 """
 from __future__ import annotations
 
@@ -60,7 +62,9 @@ import concurrent.futures as cf
 import datetime as dt
 import json
 import os
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -94,13 +98,14 @@ class Model:
 
 # Only routes Hermes can reach today (providers in config.yaml, built-in xai-oauth).
 CATALOG: tuple[Model, ...] = (
-    Model("DeepSeek", "flash", "v4", "cline2", "cline2-pass/deepseek-v4-flash", 1_000_000),
+    Model("Z.ai", "glm-5.3-flash", "5.3", "cline2", "cline-pass/glm-5.3-flash", 1_048_576),
+    Model("Z.ai", "glm-5.3-flash", "5.3", "cline", "cline-pass/glm-5.3-flash", 1_048_576),
+    Model("Xiaomi", "mimo-v2.6-flash", "2.6", "cline2", "cline-pass/mimo-v2.6-flash", 1_050_000),
+    Model("Xiaomi", "mimo-v2.6-flash", "2.6", "cline", "cline-pass/mimo-v2.6-flash", 1_050_000),
     Model("DeepSeek", "pro", "v4", "cline2", "cline2-pass/deepseek-v4-pro", 1_000_000),
     Model("Moonshot", "kimi", "k3", "cline2", "cline2-pass/kimi-k3", 1_048_576),
-    Model("Z.ai", "glm", "5.2", "cline2", "cline2-pass/glm-5.2", 1_000_000),
     Model("MiniMax", "minimax", "m3", "cline2", "cline2-pass/minimax-m3", 1_048_576),
     Model("Alibaba", "qwen max", "3.7", "cline2", "cline2-pass/qwen3.7-max", 1_000_000),
-    Model("DeepSeek", "flash", "v4", "cline", "cline-pass/deepseek-v4-flash", 1_000_000),
     Model("DeepSeek", "pro", "v4", "cline", "cline-pass/deepseek-v4-pro", 1_000_000),
     Model("xAI", "grok", "4.7", "xai-oauth", "grok-4.7", 500_000, aiuse_provider="grok"),
 )
@@ -109,13 +114,16 @@ CATALOG: tuple[Model, ...] = (
 # --auto preference (model-routing skill: Flash-primary chain with same-model provider
 # failover first; cheap pools before reserve pools; the xai-oauth subscription last so a
 # depleted grok pool is not also the side-model route the main model falls back to).
+# 2026-12-07 (/steps): replaced officially deprecated deepseek-v4-flash and glm-5.2 with
+# live-verified cline-pass/glm-5.3-flash and cline-pass/mimo-v2.6-flash.
 AUTO_ORDER: tuple[str, ...] = (
-    "cline2:cline2-pass/deepseek-v4-flash",
-    "cline:cline-pass/deepseek-v4-flash",
+    "cline2:cline-pass/glm-5.3-flash",
+    "cline:cline-pass/glm-5.3-flash",
+    "cline2:cline-pass/mimo-v2.6-flash",
+    "cline:cline-pass/mimo-v2.6-flash",
     "cline2:cline2-pass/deepseek-v4-pro",
     "cline:cline-pass/deepseek-v4-pro",
     "cline2:cline2-pass/kimi-k3",
-    "cline2:cline2-pass/glm-5.2",
     "cline2:cline2-pass/minimax-m3",
     "cline2:cline2-pass/qwen3.7-max",
     "xai-oauth:grok-4.7",
@@ -126,6 +134,28 @@ EXIT_BUSY = 73  # another change-hermes holds the lock (EX_CANTCREAT): callers s
 LOCK = HERMES / "state" / "change-hermes.lock"
 LOCK_STALE_S = 1200
 AUTO_STAMP = HERMES / "state" / "change-hermes-auto.json"
+
+
+def hermes_host() -> str:
+    """Short name of the Hermes host: $HERMES_HOST, else site_hermes_host in the
+    site inventory (found relative to this script's real path). Fails closed if the
+    inventory cannot be read or lacks site_hermes_host (never silently falls back)."""
+    env = os.environ.get("HERMES_HOST", "").strip().lower()
+    if env:
+        return env
+    inv_path = Path(__file__).resolve().parents[1] / "inventory" / "group_vars" / "all.yml"
+    try:
+        text = inv_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"cannot read site_hermes_host from {inv_path}: {exc}") from exc
+    m = re.search(r"^site_hermes_host:\s*[\"']?([A-Za-z0-9_-]+)", text, re.MULTILINE)
+    if not m:
+        raise RuntimeError(f"site_hermes_host not defined in {inv_path}")
+    return m.group(1).lower()
+
+
+def is_hermes_host() -> bool:
+    return socket.gethostname().split(".")[0].lower() == hermes_host()
 
 
 def _pid_alive(pid: int) -> bool:
@@ -398,11 +428,29 @@ def auto_pick(cfg: dict, env: dict[str, str]) -> Option | None:
     return None
 
 
-def remote(argv: list[str]) -> int:
-    """Run on the Mac over ssh (forced-command gate there). 75 = unreachable."""
-    host = os.environ.get("CHANGE_HERMES_SSH", "<mac-hermes-ssh-alias>")
+def _default_ssh_host(host: str, ssh_config: Path | None = None) -> str:
+    """Prefer `<host>-change-hermes` when defined as an exact Host alias in ~/.ssh/config."""
+    candidate = f"{host}-change-hermes"
+    cfg_path = ssh_config if ssh_config is not None else (Path.home() / ".ssh" / "config")
     try:
-        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, "--", *argv],
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return host
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if parts[0].lower() == "host" and candidate in parts[1:]:
+            return candidate
+    return host
+
+
+def remote(argv: list[str]) -> int:
+    """Run on the Hermes host over ssh (forced-command gate there). 75 = unreachable."""
+    host = os.environ.get("CHANGE_HERMES_SSH") or _default_ssh_host(hermes_host())
+    try:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", host, "--", *argv],
                            timeout=900)
     except subprocess.TimeoutExpired:
         print("change-hermes: remote run timed out", file=sys.stderr)
@@ -544,15 +592,22 @@ def main() -> int:
     ap.add_argument("--config", type=Path, default=CONFIG)
     ap.add_argument("--auto", action="store_true", help="apply the first working route in AUTO_ORDER")
     ap.add_argument("--check", action="store_true", help="probe the current fallback route only")
-    ap.add_argument("--remote", action="store_true", help="run on the Mac over ssh (default when no local config)")
+    ap.add_argument("--remote", action="store_true", help="run on the Hermes host over ssh (default off that host)")
     ap.add_argument("--skip-window", metavar="HHMM-HHMM", help="exit 75 (skip) inside this local-time window")
     args = ap.parse_args()
 
-    # Hermes lives on the Mac: off macOS, without an explicit --config/HERMES_HOME, run there.
-    local = sys.platform == "darwin" or "HERMES_HOME" in os.environ or "--config" in sys.argv
-    if args.remote or not local:
-        fwd = [a for a in sys.argv[1:] if a != "--remote"]
-        return remote(fwd)
+    # Hermes lives on the single host configured by site_hermes_host (inventory/group_vars/all.yml):
+    # anywhere else, without an explicit --config/HERMES_HOME, run there over ssh.
+    explicit_local = "HERMES_HOME" in os.environ or "--config" in sys.argv
+    if args.remote or not explicit_local:
+        try:
+            on_hermes_host = is_hermes_host()
+        except RuntimeError as exc:
+            print(f"change-hermes: {exc}", file=sys.stderr)
+            return 2
+        if args.remote or not on_hermes_host:
+            fwd = [a for a in sys.argv[1:] if a != "--remote"]
+            return remote(fwd)
 
     if args.skip_window and in_window(args.skip_window):
         print(f"skip: inside window {args.skip_window}")

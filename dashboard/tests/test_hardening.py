@@ -99,16 +99,20 @@ def test_templates_filter_external_hrefs():
 def test_safe_url_rewrites_legacy_thread_links_and_keeps_gmail_web():
     tid = "0123456789abcdef"
     dodo = f"https://dodosend.com/t/{tid}?account=user@example.com"
-    gmail = f"https://mail.google.com/mail/u/user@example.com/#all/{tid}"
+    gmail = f"https://mail.google.com/mail/?authuser=user@example.com#all/{tid}"
     assert safe_url(f"https://mail.google.com/mail/u/0/#all/{tid}") == gmail
     assert safe_url(f"https://mail.google.com/mail/u/other@example.com/#all/{tid}") == (
-        f"https://mail.google.com/mail/u/other@example.com/#all/{tid}"
+        f"https://mail.google.com/mail/?authuser=other@example.com#all/{tid}"
+    )
+    assert safe_url(f"https://mail.google.com/mail/?authuser=other@example.com#all/{tid}") == (
+        f"https://mail.google.com/mail/?authuser=other@example.com#all/{tid}"
     )
     assert safe_url(f"dodosend://thread/{tid}") == dodo
     assert not is_safe_url(f"dodosend://thread/{tid}")
     assert is_safe_url(f"https://mail.google.com/mail/u/0/#all/{tid}")
     search = "https://mail.google.com/mail/u/0/#search/from%3Aa%40b.com"
-    assert safe_url(search) == search
+    assert safe_url(search) == "https://mail.google.com/mail/?authuser=user@example.com#search/from%3Aa%40b.com"
+    assert safe_url("https://mail.google.com/mail/u/0/#drafts") == "https://mail.google.com/mail/?authuser=user@example.com#drafts"
     from briefs.web import render_markdown
     # 2026-11-15: every thread-pair form renders as the vendored favicons, Dodosend then Gmail.
     for d_lbl, g_lbl in [(" ", " "), ("🍎", "🤖"), ("·", "·"), ("Dodosend", "Gmail"), ("macOS", "Android")]:
@@ -117,7 +121,7 @@ def test_safe_url_rewrites_legacy_thread_links_and_keeps_gmail_web():
         assert html.index(dodo) < html.index(gmail)
         assert html.count('class="email-fav-link"') == 2, html
         assert 'src="/static/favicon-dodosend.png" alt="Dodosend"' in html
-        assert 'src="/static/favicon-gmail.png" alt="Gmail"' in html
+        assert 'src="/static/favicon-gmail.png" alt="Gmail (desktop)"' in html
         assert html.index("favicon-dodosend.png") < html.index("favicon-gmail.png")
         for leftover in ("🍎", "🤖", "·", ">Gmail<", ">Dodosend<", ">macOS<", ">Android<"):
             assert leftover not in html, (leftover, html)
@@ -144,16 +148,15 @@ def test_item_row_renders_email_pair_as_local_favicons():
     env.filters["email_icon"] = email_link_icon
     env.filters["md"] = render_markdown
     links = ensure_email_link_pair([{"label": "PR", "url": "https://github.com/a/b/pull/1"}], f"gmail:{tid}")
-    assert [l["label"] for l in links] == [" ", " ", "PR"]
+    assert [l["label"] for l in links] == ["📬", "PR"]
     item = {"item_id": 1, "display_id": "1", "title": "Reply to Mom", "links": links, "status": "pending"}
     html = env.get_template("partials/item_row.html").render(item=item, csrf_token="x")
-    from briefs.parse import dodosend_thread_url, gmail_web_url
-
-    dodo, gmail = dodosend_thread_url(tid), gmail_web_url(tid)
-    assert html.index(dodo) < html.index(gmail)
-    assert '<img class="email-fav" src="/static/favicon-dodosend.png" alt="Dodosend"' in html
-    assert '<img class="email-fav" src="/static/favicon-gmail.png" alt="Gmail"' in html
+    picker = f"https://multiemail-link.pages.dev/e/?th={tid}&account=user@example.com"
+    assert picker.replace("&", "&amp;") in html
+    assert "dodosend.com/t/" not in html and "mail.google.com" not in html
+    assert '<img class="email-fav email-fav-picker" src="/static/favicon-fairemail.png" alt="Email (choose app)"' in html
+    assert html.count('email-fav-link"') == 1, html
     assert 'title="PR"' in html  # non-email links keep the 🔗 icon with their label
-    for static in ("favicon-dodosend.png", "favicon-gmail.png"):
+    for static in ("favicon-dodosend.png", "favicon-gmail.png", "favicon-fairemail.png"):
         p = REPO_ROOT / "briefs" / "static" / static
         assert p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"

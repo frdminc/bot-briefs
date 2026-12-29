@@ -6,4 +6,15 @@ flock -n /home/box/.local/state/watchdogs/guardian.lock true 2>/dev/null && \
   setsid nohup /home/box/agent-data/shared/watchdogs/bin/watchdog-guardian >/dev/null 2>&1 < /dev/null &
 # drop-watch: no-model watcher for the second user's drop folder (added 2026-10-25); flock inside the script keeps it single.
 setsid nohup /home/box/agent-data/shared/watchdogs/bin/drop-watch >/dev/null 2>&1 < /dev/null &
+# 2026-12-28: run the rollback scan once per boot, as soon as the startup hook runs.
+RB=/home/box/agent-data/shared/watchdogs/bin/wd-rollback-scan
+RS=/home/box/.local/state/rollback
+if [ -x "$RB" ]; then
+  mkdir -p "$RS"
+  BID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
+  if [ -n "$BID" ] && [ "$(cat "$RS/boot-checked" 2>/dev/null || true)" != "$BID" ]; then
+    echo "$BID" > "$RS/boot-checked"
+    setsid nohup "$RB" >/dev/null 2>&1 < /dev/null &
+  fi
+fi
 exit 0

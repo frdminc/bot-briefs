@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Usage: ref [--dir DIR] <BOT>
+"""Usage: ref [--dir DIR] [--plain] <BOT>
 
-Prints the next Ref line with an America/New_York timestamp, e.g.
-"Ref: CHIEF-2s 2026-12-20_11:51:00 am" (rule of 2026-12-20). The timestamp is
-yyyy-mm-dd_hh:mm:ss am/pm: 12-hour zero-padded hour (01-12), lowercase am/pm.
+Prints the next Ref line with an America/New_York timestamp, wrapped in
+backticks as Markdown inline code (rule of 2026-12-23, so phones stop
+auto-linking "<id> <yyyy-mm-dd>" as a phone number), e.g.
+"`Ref: CHIEF-2s 2026-12-23_11:51:00am`". --plain prints the bare line
+"Ref: CHIEF-2s 2026-12-23_11:51:00am" for non-Markdown callers. The timestamp is
+yyyy-mm-dd_hh:mm:ssam/pm: 12-hour zero-padded hour (01-12), lowercase am/pm
+(rule of 2026-12-20).
 
 One GLOBAL counter is shared by
 all bots, encoded in base 36 (0-9a-z) and never reset, so the id is unique
@@ -34,7 +38,7 @@ from zoneinfo import ZoneInfo
 ET = ZoneInfo("America/New_York")
 DEFAULT_DIR = "/home/box/agent-data/shared/refs"
 DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
-USAGE = "usage: ref [--dir DIR] <BOT>   (prints next global base-36 Ref line)"
+USAGE = "usage: ref [--dir DIR] [--plain] <BOT>   (prints next global base-36 Ref line, backtick-wrapped)"
 
 
 def normalize_bot(name: str) -> str:
@@ -43,16 +47,28 @@ def normalize_bot(name: str) -> str:
 
 def parse_args(argv):
     d = os.environ.get("REFS_DIR") or DEFAULT_DIR
-    args = list(argv[1:])
-    if args and args[0] in ("--dir", "-d"):
-        if len(args) < 2:
-            sys.exit(USAGE)
-        d, args = args[1], args[2:]
-    elif args and args[0].startswith("--dir="):
-        d, args = args[0].split("=", 1)[1], args[1:]
+    plain = False
+    args = []
+    rest = list(argv[1:])
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("--dir", "-d"):
+            if i + 1 >= len(rest):
+                sys.exit(USAGE)
+            d = rest[i + 1]
+            i += 2
+            continue
+        if a.startswith("--dir="):
+            d = a.split("=", 1)[1]
+        elif a == "--plain":
+            plain = True
+        else:
+            args.append(a)
+        i += 1
     if not args or args[0].startswith("-") or len(args) > 1:
         sys.exit(USAGE)
-    return d, normalize_bot(args[0])
+    return d, normalize_bot(args[0]), plain
 
 
 def agent_hint() -> str:
@@ -64,11 +80,11 @@ def agent_hint() -> str:
 
 
 def ref_timestamp(dt: datetime) -> str:
-    """yyyy-mm-dd_hh:mm:ss am/pm in America/New_York (12-hour, zero-padded, lowercase)."""
+    """yyyy-mm-dd_hh:mm:ssam/pm in America/New_York (12-hour, zero-padded, lowercase)."""
     dt = dt.astimezone(ET)
     hour12 = dt.hour % 12 or 12
     ampm = "am" if dt.hour < 12 else "pm"
-    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}_{hour12:02d}:{dt.minute:02d}:{dt.second:02d} {ampm}"
+    return f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}_{hour12:02d}:{dt.minute:02d}:{dt.second:02d}{ampm}"
 
 
 def base36(n: int) -> str:
@@ -100,7 +116,7 @@ def atomic_write(path: str, data: str) -> None:
 
 
 def main() -> None:
-    d, bot = parse_args(sys.argv)
+    d, bot, plain = parse_args(sys.argv)
     os.makedirs(d, exist_ok=True)
     lock_path = os.path.join(d, ".lock")
     count_path = os.path.join(d, "GLOBAL.count")
@@ -121,8 +137,8 @@ def main() -> None:
         with open(log_path, "a") as log:
             log.write(line)
             log.flush()
-            os.fsync(log.fileno())
-    print(f"Ref: {bot}-{ident} {ref_timestamp(now)}")
+    line = f"Ref: {bot}-{ident} {ref_timestamp(now)}"
+    print(line if plain else "`" + line + "`")
 
 
 if __name__ == "__main__":

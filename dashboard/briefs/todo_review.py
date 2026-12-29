@@ -27,7 +27,11 @@ from fastapi.responses import HTMLResponse
 from briefs.config import TZ_ET, now_et, state_home
 from briefs.parse import (
     dodosend_thread_url,
+    email_picker_url,
+    fairemail_url,
+    gmail_mobile_url,
     gmail_web_url,
+    parse_fairemail_link,
     is_canonical_dodosend_url,
     parse_gmail_thread_ref,
     rewrite_gmail_link_for_display,
@@ -249,7 +253,8 @@ def build_email_links(
     thread_lookup: Optional[dict[str, dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
     """Build safe email/thread links for a row:
-    - Known 16-hex Gmail thread IDs -> a pair: Dodosend then Gmail web, link text " " (favicons in the UI).
+    - Known 16-hex Gmail thread IDs -> 2026-12-23 4-link set: Dodosend, Desktop Gmail, FairEmail (only if a
+      valid FairEmail link with the RFC 822 Message-ID is present), Mobile Gmail (favicons in the UI).
     - Preserves Gmail #search/... links only when no thread ID is known (no Dodosend search URL).
     - Preserves safe Shortwave / https links.
     - Accepts legacy dodosend://, dodo-link.pages.dev, and mail.google.com thread URLs as input;
@@ -300,7 +305,18 @@ def build_email_links(
             candidate_urls.append((item["url"].strip(), lbl))
 
     # 3. Extract any 16-hex thread IDs present in accepted input URL forms
+    fe_mids: dict[str, str] = {}
+    fe_loose: list[str] = []
     for raw_u, _ in candidate_urls:
+        fe = parse_fairemail_link(raw_u)
+        if fe:
+            if fe[0]:
+                _add_tid(fe[0], fe[2])
+                if fe[1]:
+                    fe_mids.setdefault(fe[0], fe[1])
+            elif fe[1]:
+                fe_loose.append(fe[1])
+            continue
         ref = parse_gmail_thread_ref(raw_u)
         if ref:
             _add_tid(ref[0], ref[1])
@@ -308,28 +324,21 @@ def build_email_links(
     out: list[dict[str, Any]] = []
     emitted_urls: set[str] = set()
 
-    # Emit Dodosend then Gmail web for every known 16-hex thread ID (2026-11-14 pair rule, 2026-11-15 space labels)
+    # Emit ONE email link per known thread: the 4-button picker (2026-12-23 later choice).
+    if fe_loose and len(known_threads) == 1:
+        fe_mids.setdefault(known_threads[0][0], fe_loose[0])
     multi_tid = len(known_threads) > 1
     for idx, (tid, acct) in enumerate(known_threads, start=1):
         suffix = f" {idx}" if multi_tid else ""
-        dodo_url = dodosend_thread_url(tid, acct)
-        gmail_url = gmail_web_url(tid, acct)
+        pick_url = email_picker_url(tid, acct, fe_mids.get(tid))
         out.append({
-            "kind": "dodosend",
-            "label": " ",
-            "url": dodo_url,
+            "kind": "picker",
+            "label": "📬",
+            "url": pick_url,
             "external": True,
-            "tooltip": f"Open thread {tid} in Dodosend{suffix}",
+            "tooltip": f"Open email thread {tid} (choose Dodosend, Desktop Gmail, FairEmail or Mobile Gmail){suffix}",
         })
-        out.append({
-            "kind": "gmail",
-            "label": " ",
-            "url": gmail_url,
-            "external": True,
-            "tooltip": f"Open thread {tid} in Gmail{suffix}",
-        })
-        emitted_urls.add(dodo_url)
-        emitted_urls.add(gmail_url)
+        emitted_urls.add(pick_url)
 
     # Preserve Gmail search links (only if no thread id is known), Shortwave, other safe links
     search_links: list[tuple[str, Optional[str]]] = []
@@ -751,16 +760,22 @@ def _refresh_stored_review_links(raw_links: Any) -> list[dict[str, Any]]:
         return []
     known: list[tuple[str, str, Optional[str]]] = []  # tid, account, label
     seen: set[str] = set()
+    refresh_mids: dict[str, str] = {}
     rest: list[dict[str, Any]] = []
     search: list[dict[str, Any]] = []
     for lk in raw_links:
         if not isinstance(lk, dict) or not isinstance(lk.get("url"), str):
             continue
         url = lk["url"].strip()
+        fe = parse_fairemail_link(url)
+        if fe and fe[0] and fe[1]:
+            refresh_mids.setdefault(fe[0], fe[1])
         ref = parse_gmail_thread_ref(url)
         if ref:
             tid, acct = ref
             if tid in seen:
+                if fe and fe[2] and acct in (None, DEFAULT_ACCOUNT):
+                    pass
                 continue
             seen.add(tid)
             lbl = lk.get("label") if isinstance(lk.get("label"), str) else None
@@ -780,18 +795,11 @@ def _refresh_stored_review_links(raw_links: Any) -> list[dict[str, Any]]:
     for idx, (tid, acct, lbl) in enumerate(known, start=1):
         suffix = f" {idx}" if multi else ""
         out.append({
-            "kind": "dodosend",
-            "label": " ",
-            "url": dodosend_thread_url(tid, acct),
+            "kind": "picker",
+            "label": "📬",
+            "url": email_picker_url(tid, acct, refresh_mids.get(tid)),
             "external": True,
-            "tooltip": f"Open thread {tid} in Dodosend{suffix}",
-        })
-        out.append({
-            "kind": "gmail",
-            "label": " ",
-            "url": gmail_web_url(tid, acct),
-            "external": True,
-            "tooltip": f"Open thread {tid} in Gmail{suffix}",
+            "tooltip": f"Open email thread {tid} (choose Dodosend, Desktop Gmail, FairEmail or Mobile Gmail){suffix}",
         })
     if not known:
         out.extend(search)

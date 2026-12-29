@@ -1,62 +1,910 @@
 #!/usr/bin/env python3
 """risk-watch: zero-token box risk watcher (disk + grok-bot weekly pool).
-Usage: risk-watch check [--dry-run]   one pass (dry-run: print what would be sent, no state change)
-       risk-watch loop                run check every 10 min forever (used by start)
+Usage: risk-watch check [--dry-run]                       one pass (dry-run: print what would be sent, no state change)
+       risk-watch backtest FILE.csv [--mount /home/box]   replay CSV through old vs new disk algorithms (no writes/sends)
+       risk-watch disk-report [--file FILE.csv] [--mount M]  show history span, baseline slope, and temp-spike stats
+       risk-watch loop                                    run check every 10 min forever (used by start)
        risk-watch start | stop | status
-Force thresholds for testing (env): RW_DISK_WARN, RW_DISK_CRIT, RW_ETA_H, RW_POOL_PROJ, RW_POOL_USED, RW_POOL_CRIT
-State/logs: ~/.local/state/risk-watch/   Sends: notify-bot coding + hermes-ping "box: <warning>" (Telegram)."""
-import json, os, subprocess, sys, time, datetime, signal
+Force thresholds for testing (env):
+  RW_DISK_WARN, RW_DISK_CRIT, RW_ETA_H, RW_BASE_ETA_D, RW_BASE_LONG_D, RW_BASE_SHORT_H,
+  RW_BASE_MIN_SPAN_H, RW_BASE_MIN_BUCKETS, RW_BUCKET_SEC, RW_ELEV_MARGIN_GIB, RW_ELEV_MARGIN_PCT,
+  RW_SUST_WIN_H, RW_SUST_MAX_WIN_H, RW_SPIKE_LOOKBACK_D, RW_SPIKE_PERSIST_MULT,
+  RW_SUST_PCT_WARN, RW_RUNAWAY_WIN_H, RW_RUNAWAY_PCT, RW_RUNAWAY_ETA_H,
+  RW_COLD_HIST_H, RW_COLD_RUNAWAY_PCT, RW_COLD_RUNAWAY_ETA_H, RW_HIST_DAYS, RW_DISK_HIST_DIR,
+  RW_STATE_DIR, RW_POOL_PROJ, RW_POOL_USED, RW_POOL_CRIT
+State/logs: ~/.local/state/risk-watch/   Durable disk history: /home/box/agent-data/shared/disk-history/
+Sends: notify-bot coding + hermes-ping "box: <warning>" (Telegram)."""
+import csv, datetime, json, math, os, signal, subprocess, sys, time
 from zoneinfo import ZoneInfo
-H = os.path.expanduser("~"); BIN = H + "/.local/bin"; ST = H + "/.local/state/risk-watch"
-os.makedirs(ST, exist_ok=True)
-ET = ZoneInfo("America/New_York")
-E = lambda k, d: float(os.environ.get(k, d))
-DISK_WARN, DISK_CRIT, ETA_H = E("RW_DISK_WARN", 85), E("RW_DISK_CRIT", 95), E("RW_ETA_H", 24)
-POOL_PROJ, POOL_USED, POOL_CRIT = E("RW_POOL_PROJ", 90), E("RW_POOL_USED", 80), E("RW_POOL_CRIT", 95)
-REWARN = 6 * 3600; INTERVAL = 600
-def log(m):
-    with open(ST + "/log", "a") as f: f.write(f"{datetime.datetime.now(ET):%F %T %Z} {m}\n")
-def et(ts): return datetime.datetime.fromtimestamp(ts, ET).strftime("%a %b %-d %-I:%M %p ET")
-def load(n, d):
-    try: return json.load(open(f"{ST}/{n}"))
-    except Exception: return d
-def save(n, v):
-    t = f"{ST}/{n}.tmp"; json.dump(v, open(t, "w")); os.replace(t, f"{ST}/{n}")
 
-def disk_checks(now, hist):
+H = os.path.expanduser("~")
+BIN = H + "/.local/bin"
+ST = os.environ.get("RW_STATE_DIR", H + "/.local/state/risk-watch")
+HIST_DIR = os.environ.get("RW_DISK_HIST_DIR", "/home/box/agent-data/shared/disk-history")
+ET = ZoneInfo("America/New_York")
+GIB = float(2 ** 30)
+
+E = lambda k, d: float(os.environ.get(k, d))
+
+# Hard safety thresholds (unchanged semantics)
+DISK_WARN = E("RW_DISK_WARN", 85)
+DISK_CRIT = E("RW_DISK_CRIT", 95)
+ETA_H = E("RW_ETA_H", 24)  # sustained-growth ETA-to-warn threshold (hours) & old-algo comparison
+
+# Baseline / low-water trend parameters
+BASE_ETA_D = E("RW_BASE_ETA_D", 7)               # warn if baseline reaches DISK_WARN within N days
+BASE_LONG_D = E("RW_BASE_LONG_D", 14)            # long baseline window (days)
+BASE_SHORT_H = E("RW_BASE_SHORT_H", 48)          # short baseline window (hours) to catch recent shift
+BASE_MIN_SPAN_H = E("RW_BASE_MIN_SPAN_H", 24)    # minimum span for baseline trend (hours)
+BASE_MIN_BUCKETS = int(E("RW_BASE_MIN_BUCKETS", 12))  # minimum low-water buckets
+BUCKET_SEC = int(E("RW_BUCKET_SEC", 3600))       # fixed bucket size for low-water marks (1 hour)
+BASE_MIN_GROWTH_GIB = E("RW_BASE_MIN_GROWTH_GIB", 0.25)  # absolute floor on meaningful window growth
+BASE_MIN_GROWTH_PCT = E("RW_BASE_MIN_GROWTH_PCT", 0.25)  # relative floor (% of usable) on window growth
+BASE_CI_RATIO = E("RW_BASE_CI_RATIO", 0.25)      # lower 95% Sen CI bound must be >= this fraction of slope
+
+# Multi-window sustained elevation & runaway fast-path parameters
+ELEV_MARGIN_GIB = E("RW_ELEV_MARGIN_GIB", 2.0)   # min bytes above baseline_low to count as elevated
+ELEV_MARGIN_PCT = E("RW_ELEV_MARGIN_PCT", 3.0)   # min % of usable above baseline_low
+SUST_WIN_H = E("RW_SUST_WIN_H", 3)               # min/default floor persistence window (hours)
+SUST_MAX_WIN_H = E("RW_SUST_MAX_WIN_H", 12)      # max adaptive floor persistence window (hours)
+SPIKE_LOOKBACK_D = E("RW_SPIKE_LOOKBACK_D", 14)  # lookback window for completed temp spikes (days)
+SPIKE_PERSIST_MULT = E("RW_SPIKE_PERSIST_MULT", 1.5)  # persistence multiplier over max completed spike
+SUST_PCT_WARN = E("RW_SUST_PCT_WARN", 75)        # warn on sustained growing elevation if pct >= this
+SUST_MIN_STEP_GIB = E("RW_SUST_MIN_STEP_GIB", 0.03125)  # 32 MiB min hourly floor step to confirm still growing
+SUST_MIN_STEP_PCT = E("RW_SUST_MIN_STEP_PCT", 0.05)     # 0.05% of usable min hourly floor step
+RUNAWAY_WIN_H = E("RW_RUNAWAY_WIN_H", 1)         # runaway fast-path floor window (hours)
+RUNAWAY_PCT = E("RW_RUNAWAY_PCT", 70)            # runaway fast-path minimum % used
+RUNAWAY_ETA_H = E("RW_RUNAWAY_ETA_H", 6)         # runaway fast-path: reaches DISK_WARN within N hours
+SPIKE_HEIGHT_TOL_GIB = E("RW_SPIKE_HEIGHT_TOL_GIB", 1.0)  # tolerance above tallest past temp spike
+
+# Cold-start parameters (< COLD_HIST_H of history)
+COLD_HIST_H = E("RW_COLD_HIST_H", 6)
+COLD_RUNAWAY_PCT = E("RW_COLD_RUNAWAY_PCT", 80)
+COLD_RUNAWAY_ETA_H = E("RW_COLD_RUNAWAY_ETA_H", 6)
+
+# Durable history retention
+HIST_RETENTION_D = E("RW_HIST_DAYS", 400)
+CSV_HEADER = ["epoch", "iso_time_ET", "mount", "used_bytes", "avail_bytes", "total_bytes", "pct"]
+
+# Pool & daemon settings (unchanged)
+POOL_PROJ, POOL_USED, POOL_CRIT = E("RW_POOL_PROJ", 90), E("RW_POOL_USED", 80), E("RW_POOL_CRIT", 95)
+REWARN = 6 * 3600
+INTERVAL = 600
+
+
+def log(m):
+    os.makedirs(ST, exist_ok=True)
+    with open(ST + "/log", "a") as f:
+        f.write(f"{datetime.datetime.now(ET):%F %T %Z} {m}\n")
+
+
+def et(ts):
+    return datetime.datetime.fromtimestamp(ts, ET).strftime("%a %b %-d %-I:%M %p ET")
+
+
+def iso_et(ts):
+    return datetime.datetime.fromtimestamp(ts, ET).isoformat(timespec="seconds")
+
+
+def load(n, d):
+    try:
+        with open(f"{ST}/{n}") as f:
+            return json.load(f)
+    except Exception:
+        return d
+
+
+def save(n, v):
+    os.makedirs(ST, exist_ok=True)
+    t = f"{ST}/{n}.tmp"
+    with open(t, "w") as f:
+        json.dump(v, f)
+    os.replace(t, f"{ST}/{n}")
+
+
+# ---------------------------------------------------------------------------
+# Durable per-mount CSV history
+# ---------------------------------------------------------------------------
+
+def mount_filename(mount):
+    """Map a mount point to a portable CSV filename (keyed by mount, not st_dev)."""
+    s = mount.strip("/")
+    if not s:
+        return "root.csv"
+    safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in s)
+    return f"{safe}.csv"
+
+
+def _parse_sample_row(row):
+    """Parse a CSV row into (epoch, mount, used, avail, total, pct) or None if corrupt."""
+    if not row or len(row) < 7:
+        return None
+    if row[0].strip().lower() == "epoch":
+        return None
+    try:
+        epoch = float(row[0])
+        mount = row[2].strip()
+        used = float(row[3])
+        avail = float(row[4])
+        tot = float(row[5])
+        pct = float(row[6])
+    except (ValueError, IndexError):
+        return None
+    if not mount:
+        return None
+    if not all(math.isfinite(x) for x in (epoch, used, avail, tot, pct)):
+        return None
+    if epoch <= 0 or used < 0 or avail < 0 or tot < 0:
+        return None
+    return (epoch, mount, used, avail, tot, pct)
+
+
+def read_csv_samples(path, mount_filter=None):
+    """Read durable CSV, tolerating corrupt lines, duplicate timestamps, and unsorted/backwards clocks.
+    Returns list of (epoch, mount, used, avail, total, pct) sorted ascending by epoch.
+    """
+    if not os.path.exists(path):
+        return []
+    dedup = {}
+    try:
+        with open(path, "r", newline="", encoding="utf-8", errors="replace") as f:
+            reader = csv.reader(f)
+            for row in reader:
+                s = _parse_sample_row(row)
+                if s is None:
+                    continue
+                if mount_filter is not None and s[1] != mount_filter:
+                    continue
+                # Dedupe by rounded integer epoch + mount; keep latest occurrence.
+                dedup[(int(round(s[0])), s[1])] = s
+    except OSError:
+        return []
+    out = list(dedup.values())
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _format_csv_line(epoch, mount, used, avail, tot, pct):
+    return f"{int(round(epoch))},{iso_et(epoch)},{mount},{int(round(used))},{int(round(avail))},{int(round(tot))},{pct:.1f}\n"
+
+
+def _write_csv_atomic(path, samples):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        f.write(",".join(CSV_HEADER) + "\n")
+        for s in samples:
+            f.write(_format_csv_line(*s))
+    os.replace(tmp, path)
+
+
+def _load_hist_meta(hist_dir):
+    p = os.path.join(hist_dir, ".meta.json")
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_hist_meta(hist_dir, meta):
+    os.makedirs(hist_dir, exist_ok=True)
+    p = os.path.join(hist_dir, ".meta.json")
+    t = f"{p}.tmp.{os.getpid()}"
+    with open(t, "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+    os.replace(t, p)
+
+
+def _merge_samples(*sample_lists):
+    """Merge multiple sample lists, deduping by (int(round(epoch)), mount), sorted by epoch."""
+    dedup = {}
+    for lst in sample_lists:
+        for s in lst:
+            dedup[(int(round(s[0])), s[1])] = s
+    out = list(dedup.values())
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _maybe_merge_seed(hist_dir, dry):
+    """If hist_dir/seed.csv exists and hasn't been merged yet, merge it into per-mount CSVs.
+    In dry-run mode, returns a dict {mount: [samples]} without writing anything to disk.
+    """
+    seed_path = os.path.join(hist_dir, "seed.csv")
+    if not os.path.exists(seed_path):
+        return {}
+    try:
+        st = os.stat(seed_path)
+        sig = f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return {}
+    meta = _load_hist_meta(hist_dir)
+    if meta.get("seed_sig") == sig:
+        return {}
+    seed_rows = read_csv_samples(seed_path)
+    by_mount = {}
+    for s in seed_rows:
+        by_mount.setdefault(s[1], []).append(s)
+    if dry:
+        return by_mount
+    os.makedirs(hist_dir, exist_ok=True)
+    for mnt, rows in by_mount.items():
+        fpath = os.path.join(hist_dir, mount_filename(mnt))
+        existing = read_csv_samples(fpath, mount_filter=mnt)
+        merged = _merge_samples(rows, existing)
+        _write_csv_atomic(fpath, merged)
+    meta["seed_sig"] = sig
+    _save_hist_meta(hist_dir, meta)
+    return {}
+
+
+def _load_and_record_mount_history(hist_dir, mount, now, used, avail, tot, pct, legacy_hist, dry):
+    """Load durable history for `mount`, merging seed.csv / legacy history.json as needed,
+    append the current sample (unless dry), and prune >HIST_RETENTION_D at most once/day.
+    Returns chronological list of samples (epoch, mount, used, avail, tot, pct) with epoch <= now.
+    """
+    dry_seed_by_mount = _maybe_merge_seed(hist_dir, dry)
+    fpath = os.path.join(hist_dir, mount_filename(mount))
+    existing = read_csv_samples(fpath, mount_filter=mount)
+    if dry and mount in dry_seed_by_mount:
+        existing = _merge_samples(dry_seed_by_mount[mount], existing)
+
+    imported = []
+    if not existing and legacy_hist:
+        usable_now = used + avail
+        for row in legacy_hist:
+            try:
+                t_old, u_old = float(row[0]), float(row[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not (math.isfinite(t_old) and math.isfinite(u_old)) or t_old <= 0 or u_old < 0:
+                continue
+            a_old = max(0.0, usable_now - u_old) if usable_now > 0 else 0.0
+            p_old = (100.0 * u_old / usable_now) if usable_now > 0 else 0.0
+            imported.append((t_old, mount, u_old, a_old, tot, p_old))
+
+    cur = (float(now), mount, float(used), float(avail), float(tot), float(pct))
+    all_samples = _merge_samples(imported, existing, [cur])
+
+    if not dry:
+        os.makedirs(hist_dir, exist_ok=True)
+        need_rewrite = (not os.path.exists(fpath)) or bool(imported)
+        meta = _load_hist_meta(hist_dir)
+        prune_key = f"prune:{mount_filename(mount)}"
+        last_prune = float(meta.get(prune_key, 0.0))
+        cutoff = now - HIST_RETENTION_D * 86400.0
+        has_expired = bool(all_samples and all_samples[0][0] < cutoff)
+
+        if has_expired and (now - last_prune >= 86400.0):
+            pruned = [s for s in all_samples if s[0] >= cutoff]
+            _write_csv_atomic(fpath, pruned)
+            meta[prune_key] = now
+            _save_hist_meta(hist_dir, meta)
+            all_samples = pruned
+        elif need_rewrite:
+            _write_csv_atomic(fpath, all_samples)
+        else:
+            # Append-only fast path (normal 10-min tick)
+            with open(fpath, "a", newline="", encoding="utf-8") as f:
+                f.write(_format_csv_line(*cur))
+
+    # Tolerate clock going backwards: ignore any future-dated samples when evaluating at `now`
+    return [s for s in all_samples if s[0] <= now + 1e-6]
+
+
+# ---------------------------------------------------------------------------
+# Robust statistical helpers (stdlib-only)
+# ---------------------------------------------------------------------------
+
+def _median(vals):
+    n = len(vals)
+    if n == 0:
+        return 0.0
+    s = sorted(vals)
+    mid = n // 2
+    return s[mid] if (n % 2 == 1) else 0.5 * (s[mid - 1] + s[mid])
+
+
+def _theil_sen(pts):
+    """Compute Theil-Sen slope, lower 95% confidence bound, and fitted level at pts[-1][0].
+
+    Why Theil-Sen + lower CI bound:
+      - Theil-Sen (median of all pairwise slopes) has a ~29.3% breakdown point, so periodic
+        multi-hour spikes in a daily sawtooth do not bias the baseline trend.
+      - The approximate 95% Sen CI lower bound (index M1 = floor((N - 1.96*sqrt(Var(S))) / 2),
+        where Var(S) = n(n-1)(2n+5)/18) rejects pure single-step permanent jumps: for any
+        two-level step function, at least n(n-2)/4 pairs lie within a flat plateau (slope ~0),
+        which is strictly greater than M1 for all n >= 2, forcing slope_lo <= noise.
+    """
+    n = len(pts)
+    if n < 2:
+        return 0.0, 0.0, (pts[-1][1] if pts else 0.0)
+    slopes = []
+    for i in range(n - 1):
+        ti, yi = pts[i]
+        for j in range(i + 1, n):
+            dt = pts[j][0] - ti
+            if dt > 0:
+                slopes.append((pts[j][1] - yi) / dt)
+    if not slopes:
+        return 0.0, 0.0, pts[-1][1]
+    slopes.sort()
+    m = len(slopes)
+    slope = slopes[m // 2] if (m % 2 == 1) else 0.5 * (slopes[m // 2 - 1] + slopes[m // 2])
+    var_s = n * (n - 1) * (2 * n + 5) / 18.0
+    c_alpha = 1.96 * math.sqrt(var_s)
+    idx_lo = max(0, int(math.floor((m - c_alpha) / 2.0)))
+    slope_lo = slopes[idx_lo]
+    t_ref = pts[-1][0]
+    level_ref = _median([y + slope * (t_ref - t) for t, y in pts])
+    return slope, slope_lo, level_ref
+
+
+def _mad_bucket_diffs(pts, bucket_sec):
+    """Median Absolute Deviation (MAD) of per-bucket low-water differences.
+
+    Measuring MAD of first differences around the median difference isolates random
+    bucket-to-bucket noise (giving 0 for a clean linear ramp, unlike raw |diff|).
+    Gaps are normalized by bucket count so missed polls do not inflate noise.
+    """
+    if len(pts) < 3:
+        return 0.0
+    diffs = []
+    for i in range(1, len(pts)):
+        steps = max(1.0, (pts[i][0] - pts[i - 1][0]) / float(bucket_sec))
+        diffs.append((pts[i][1] - pts[i - 1][1]) / steps)
+    med = _median(diffs)
+    return _median([abs(d - med) for d in diffs])
+
+
+def _low_water_buckets(samples, bucket_sec=BUCKET_SEC):
+    """Group samples into fixed time buckets and take each bucket's MINIMUM used_bytes.
+
+    Returns list of (bucket_start_epoch, min_used_bytes) sorted by bucket time.
+    Using the fixed bucket start timestamp guarantees dt >= bucket_sec between distinct
+    buckets so adjacent noisy samples never produce exploding pairwise slopes.
+    """
+    buckets = {}
+    for s in samples:
+        b = int(s[0] // bucket_sec)
+        u = s[2]
+        prev = buckets.get(b)
+        if prev is None or u < prev:
+            buckets[b] = u
+    return [(b * float(bucket_sec), buckets[b]) for b in sorted(buckets)]
+
+
+def _analyze_baseline_window(buckets, now, usable, warn_bytes):
+    """Run Theil-Sen baseline significance test on a low-water bucket series.
+
+    Statistical meaning checks:
+      1. Span >= BASE_MIN_SPAN_H and count >= BASE_MIN_BUCKETS.
+      2. slope > 0 and lower 95% Sen CI bound slope_lo >= BASE_CI_RATIO * slope
+         (tight enough CI to reject step discontinuities where within-plateau noise
+         gives a tiny positive slope_lo << median cross-step slope).
+      3. Projected growth over the window exceeds bucket-to-bucket low-water noise
+         (3 * 1.4826 * MAD) and the minimum meaningful growth floor, AND even the
+         lower CI bound's growth exceeds noise (rejects noisy one-off step jumps).
+      4. The current low-water level (median of the trailing edge buckets, robust to
+         a 1-2h spike at the end) exceeds the starting low-water level (median of
+         leading edge buckets) by more than noise.
+    """
+    n = len(buckets)
+    if n < BASE_MIN_BUCKETS:
+        return None
+    span = buckets[-1][0] - buckets[0][0]
+    if span < BASE_MIN_SPAN_H * 3600.0:
+        return None
+
+    slope, slope_lo, level_ref = _theil_sen(buckets)
+    baseline_now = level_ref + slope * max(0.0, now - buckets[-1][0])
+    mad = _mad_bucket_diffs(buckets, BUCKET_SEC)
+    noise_scale = 1.4826 * mad
+    min_growth = max(BASE_MIN_GROWTH_GIB * GIB, (BASE_MIN_GROWTH_PCT / 100.0) * usable)
+
+    k_edge = max(3, min(6, n // 3))
+    start_low = _median([y for _, y in buckets[:k_edge]])
+    end_low = _median([y for _, y in buckets[-k_edge:]])
+    net_rise = end_low - start_low
+
+    significant = (
+        slope > 0.0
+        and slope_lo > 0.0
+        and slope_lo >= BASE_CI_RATIO * slope
+        and (slope * span) > max(3.0 * noise_scale, min_growth)
+        and (slope_lo * span) > max(1.0 * noise_scale, 0.5 * min_growth)
+        and net_rise > max(2.0 * noise_scale, min_growth)
+    )
+    eta_sec = None
+    if slope > 0.0:
+        rem = max(0.0, warn_bytes - baseline_now)
+        eta_sec = rem / slope
+
+    return {
+        "slope": slope,
+        "slope_lo": slope_lo,
+        "baseline_now": baseline_now,
+        "eta_sec": eta_sec,
+        "significant": significant,
+        "span_h": span / 3600.0,
+        "n_buckets": n,
+        "noise_scale": noise_scale,
+        "net_rise": net_rise,
+    }
+
+
+def _window_floor(samples, now, win_sec, min_span_frac=0.75, max_gap_sec=None):
+    """Return (floor_bytes, window_samples) for [now - win_sec, now], or (None, win)
+    if the window lacks sufficient coverage or contains a sampling gap > max_gap_sec.
+    """
+    cutoff = now - win_sec
+    win = [s for s in samples if cutoff <= s[0] <= now + 1e-6]
+    if len(win) < 2:
+        return None, win
+    span = win[-1][0] - win[0][0]
+    if span < win_sec * min_span_frac:
+        return None, win
+    if max_gap_sec is not None:
+        if (now - win[-1][0]) > max_gap_sec:
+            return None, win
+        for i in range(1, len(win)):
+            if (win[i][0] - win[i - 1][0]) > max_gap_sec:
+                return None, win
+    return min(s[2] for s in win), win
+
+
+def _adaptive_persistence_h(recent_spikes):
+    """Compute adaptive sustained-elevation persistence window from completed temporary spikes.
+    persistence_h = clamp(max(SUST_WIN_H, SPIKE_PERSIST_MULT * max_spike_h), SUST_WIN_H, SUST_MAX_WIN_H).
+    Returns (persistence_h, max_spike_h_or_None).
+    """
+    max_win = max(SUST_WIN_H, SUST_MAX_WIN_H)
+    if not recent_spikes:
+        return SUST_WIN_H, None
+    max_spike_h = max(ep[1] for ep in recent_spikes) / 3600.0
+    raw = max(SUST_WIN_H, SPIKE_PERSIST_MULT * max_spike_h)
+    persist_h = max(SUST_WIN_H, min(max_win, raw))
+    return persist_h, max_spike_h
+
+
+def _current_elevation_duration(hist, now, baseline_low, margin, max_gap_sec):
+    """Return contiguous duration (seconds) that usage has been > baseline_low + margin
+    ending at `now`. Stops at the first sample <= baseline_low + margin or a gap > max_gap_sec.
+    """
+    if baseline_low is None or not hist:
+        return 0.0
+    thresh = baseline_low + margin
+    if hist[-1][2] <= thresh:
+        return 0.0
+    t_start = hist[-1][0]
+    t_prev = hist[-1][0]
+    for idx in range(len(hist) - 2, -1, -1):
+        s = hist[idx]
+        if (t_prev - s[0]) > max_gap_sec:
+            break
+        if s[2] <= thresh:
+            break
+        t_start = s[0]
+        t_prev = s[0]
+    return max(0.0, now - t_start)
+
+
+def _sustained_fill_rate(win_sust, now, usable, win_sec=None):
+    """Estimate sustained fill rate (bytes/s) from the persistence window floor series.
+
+    Splits the window into 30-min sub-bucket floors (stripping brief intra-window spikes)
+    for Theil-Sen rate estimation, and verifies active ongoing growth by checking that:
+      1. The trailing min(win_sec, 3h) divided into 3 equal blocks has rising floors
+         (rejecting one-off jumps or finished restores that are now elevated-and-flat).
+      2. When win_sec > 3h, the final third of win_sust also has a higher floor than the
+         first third.
+    """
+    if win_sec is None:
+        win_sec = SUST_WIN_H * 3600.0
+    if len(win_sust) < 3:
+        return 0.0, False
+    # 30-min sub-bucket floors over the persistence window
+    sub_pts = _low_water_buckets(win_sust, bucket_sec=1800)
+    if len(sub_pts) >= 3:
+        rate, _, _ = _theil_sen(sub_pts)
+    else:
+        rate, _, _ = _theil_sen([(s[0], s[2]) for s in win_sust])
+
+    # Confirm usage is STILL growing in the recent part of the window (not elevated-and-flat).
+    min_step = max(SUST_MIN_STEP_GIB * GIB, (SUST_MIN_STEP_PCT / 100.0) * usable)
+    recent_sec = min(win_sec, 3.0 * 3600.0)
+    blk = recent_sec / 3.0
+    b1 = [s[2] for s in win_sust if now - recent_sec <= s[0] < now - 2.0 * blk]
+    b2 = [s[2] for s in win_sust if now - 2.0 * blk <= s[0] < now - blk]
+    b3 = [s[2] for s in win_sust if now - blk <= s[0] <= now + 1e-6]
+    if b1 and b2 and b3:
+        f1, f2, f3 = min(b1), min(b2), min(b3)
+        still_growing = (f3 > f2 + min_step) and (f3 > f1 + 1.5 * min_step)
+    else:
+        # Sparse window fallback: compare first-half min vs second-half min of recent window
+        mid = now - 0.5 * recent_sec
+        h1 = [s[2] for s in win_sust if now - recent_sec <= s[0] < mid]
+        h2 = [s[2] for s in win_sust if mid <= s[0] <= now + 1e-6]
+        still_growing = bool(h1 and h2 and (min(h2) > min(h1) + min_step))
+
+    if not still_growing:
+        return rate, False
+
+    if win_sec > 3.0 * 3600.0 + 1.0:
+        third = win_sec / 3.0
+        w1 = [s[2] for s in win_sust if now - win_sec <= s[0] < now - 2.0 * third]
+        w3 = [s[2] for s in win_sust if now - third <= s[0] <= now + 1e-6]
+        if w1 and w3 and not (min(w3) > min(w1) + 1.5 * min_step):
+            return rate, False
+
+    return rate, (rate > 0.0)
+
+
+def _runaway_rate_1h(win_1h, now, usable):
+    """Estimate short-term fill rate over the last 1h using Theil-Sen and verify rising floor."""
+    if len(win_1h) < 2:
+        return 0.0, False
+    span = win_1h[-1][0] - win_1h[0][0]
+    if span < 1800.0:  # require at least 30 min of observations in the 1h window
+        return 0.0, False
+    pts = [(s[0], s[2]) for s in win_1h]
+    rate, _, _ = _theil_sen(pts)
+    floor_1h = min(s[2] for s in win_1h)
+    min_rise = max(0.25 * GIB, 0.005 * usable)
+    # Require latest value above 1h floor AND second-half minimum rising above first-half minimum
+    mid = win_1h[0][0] + 0.5 * span
+    h1 = [s[2] for s in win_1h if s[0] <= mid]
+    h2 = [s[2] for s in win_1h if s[0] > mid]
+    rising_min = bool(h1 and h2 and min(h2) > min(h1))
+    # A one-off jump followed by a flat plateau also makes the second-half minimum exceed the
+    # first-half minimum. A runaway keeps growing, so also require the floor of the most recent
+    # third of the window to be above the floor of the middle third (flat plateau: equal floors).
+    t0 = win_1h[0][0]
+    b1 = [s[2] for s in win_1h if s[0] < t0 + span / 3.0]
+    b2 = [s[2] for s in win_1h if t0 + span / 3.0 <= s[0] < t0 + 2.0 * span / 3.0]
+    b3 = [s[2] for s in win_1h if s[0] >= t0 + 2.0 * span / 3.0]
+    recent_step = max(0.125 * GIB, 0.002 * usable)
+    still_growing_recently = bool(b2 and b3 and min(b3) > min(b2) + recent_step)
+    still_rising = ((rate > 0.0) and ((win_1h[-1][2] - floor_1h) > min_rise) and rising_min
+                    and still_growing_recently)
+    return rate, still_rising
+
+
+def _floor_above_reference(hist, now, floor_1h, margin, baseline_low):
+    """True if the last-1h floor sits above the recent normal level by more than margin.
+
+    Uses baseline_low when known; otherwise (cold start) the median of samples older than 1h,
+    falling back to the lowest sample before the 1h window. Without any earlier sample the
+    reference is unknown and the check fails (hard thresholds still apply).
+    """
+    if floor_1h is None:
+        return False
+    ref = baseline_low
+    if ref is None:
+        prior = [s[2] for s in hist if s[0] < now - 3600.0]
+        if prior:
+            ref = _median(prior)
+        else:
+            earlier = [s[2] for s in hist if s[0] < now - 1800.0]
+            if not earlier:
+                return False
+            ref = min(earlier)
+    return floor_1h > ref + margin
+
+
+# ---------------------------------------------------------------------------
+# Unified disk decision function (used by live check AND backtest)
+# ---------------------------------------------------------------------------
+
+def evaluate_disk(now, used, avail, tot, samples):
+    """Evaluate disk risk from current reading + chronological sample history (<= now).
+
+    Returns (sev, reason, info_dict).
+    Never uses the old 6h first-to-last slope.
+    """
+    usable = used + avail
+    pct = (100.0 * used / usable) if usable > 0 else 0.0
+    warn_bytes = (DISK_WARN / 100.0) * usable
+    margin = max(ELEV_MARGIN_GIB * GIB, (ELEV_MARGIN_PCT / 100.0) * usable)
+
+    hist = [s for s in samples if s[0] <= now + 1e-6]
+    hist_span = (now - hist[0][0]) if hist else 0.0
+
+    # --- 1. Hard safety thresholds (always active, including cold start) ---
+    # Still compute baseline info for informative message context when available.
+    buckets_all = _low_water_buckets(hist, BUCKET_SEC) if hist else []
+    long_cut = now - BASE_LONG_D * 86400.0
+    short_cut = now - BASE_SHORT_H * 3600.0
+    buckets_long = [b for b in buckets_all if b[0] >= long_cut]
+    buckets_short = [b for b in buckets_all if b[0] >= short_cut]
+
+    base_long = _analyze_baseline_window(buckets_long, now, usable, warn_bytes)
+    base_short = _analyze_baseline_window(buckets_short, now, usable, warn_bytes)
+
+    # Pick winning baseline slope (larger positive significant slope of long vs short)
+    best_base = None
+    best_base_label = None
+    candidates = []
+    if base_long and base_long["significant"]:
+        candidates.append((base_long["slope"], "long", base_long))
+    if base_short and base_short["significant"]:
+        candidates.append((base_short["slope"], "48h", base_short))
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        _, best_base_label, best_base = candidates[0]
+
+    # Informational baseline summary even when not alarming
+    ref_base = best_base or base_long or base_short
+    if ref_base is not None:
+        base_summary = f"baseline {ref_base['slope'] * 86400.0 / GIB:+.1f} GiB/day"
+    else:
+        base_summary = f"{hist_span / 3600.0:.1f}h history, awaiting {BASE_MIN_SPAN_H:.0f}h baseline"
+
+    info = {
+        "pct": pct,
+        "hist_span_h": hist_span / 3600.0,
+        "base_long": base_long,
+        "base_short": base_short,
+        "rule": "ok",
+    }
+
+    if pct >= DISK_CRIT:
+        info["rule"] = "hard_crit"
+        return 2, f"CRITICAL >= {DISK_CRIT:.0f}% threshold ({base_summary})", info
+    if pct >= DISK_WARN:
+        info["rule"] = "hard_warn"
+        return 1, f"usage >= {DISK_WARN:.0f}% warning threshold ({base_summary})", info
+
+    # --- 2. Cold start (< COLD_HIST_H of history) ---
+    # Only hard thresholds (handled above) + history-free runaway:
+    # pct >= 80 and minimum used over last 1h is rising toward full within 6h.
+    runaway_win_sec = RUNAWAY_WIN_H * 3600.0
+    max_gap_1h = max(2700.0, 0.75 * runaway_win_sec)
+    floor_1h, win_1h = _window_floor(
+        hist, now, runaway_win_sec, min_span_frac=0.5, max_gap_sec=max_gap_1h
+    )
+    rate_1h, rising_1h = _runaway_rate_1h(win_1h, now, usable)
+
+    if hist_span < COLD_HIST_H * 3600.0:
+        # Also require the 1h floor itself to be above the earlier level: a spike shorter than
+        # the window leaves the floor at the normal level, so it cannot look like a runaway.
+        if (pct >= COLD_RUNAWAY_PCT and rising_1h and rate_1h > 0.0
+                and _floor_above_reference(hist, now, floor_1h, margin, None)):
+            eta_full = avail / rate_1h
+            if eta_full < COLD_RUNAWAY_ETA_H * 3600.0:
+                info["rule"] = "cold_runaway"
+                return (
+                    1,
+                    f"cold-start runaway: 1h floor rising ~{rate_1h * 3600.0 / GIB:.1f} GiB/h, "
+                    f"full in ~{eta_full / 3600.0:.1f}h",
+                    info,
+                )
+        info["rule"] = "cold_ok"
+        return 0, f"cold start ({hist_span / 3600.0:.1f}h history; no runaway detected)", info
+
+    # --- 3. Multi-window sustained elevation & runaway detection (>= 6h history) ---
+    # Learn adaptive persistence window from completed temporary spikes in last SPIKE_LOOKBACK_D days.
+    # A spike still in progress is not completed and never counts toward its own allowance.
+    recent_spikes = _detect_temp_spikes(hist, now=now, lookback_days=SPIKE_LOOKBACK_D)
+    persistence_h, max_spike_h = _adaptive_persistence_h(recent_spikes)
+    sust_win_sec = persistence_h * 3600.0
+    max_gap_sust = min(2.0 * 3600.0, 0.5 * sust_win_sec)
+
+    # baseline_low = median of recent low-water bucket minima (last max(24h, 3*persistence_h),
+    # excluding current bucket) so a 9-12h adaptive window never equals the median's midpoint.
+    cur_bucket_start = int(now // BUCKET_SEC) * float(BUCKET_SEC)
+    base_low_win_sec = max(24.0, 3.0 * persistence_h) * 3600.0
+    prior_base_buckets = [
+        y for t, y in buckets_all
+        if (now - base_low_win_sec) <= t < cur_bucket_start
+    ]
+    baseline_low = _median(prior_base_buckets) if prior_base_buckets else None
+
+    floor_sust, win_sust = _window_floor(
+        hist, now, sust_win_sec, min_span_frac=0.75, max_gap_sec=max_gap_sust
+    )
+    floor_3h, _ = _window_floor(
+        hist, now, 3.0 * 3600.0, min_span_frac=0.75, max_gap_sec=1.5 * 3600.0
+    )
+    floor_6h, _ = _window_floor(
+        hist, now, 6.0 * 3600.0, min_span_frac=0.75, max_gap_sec=2.0 * 3600.0
+    )
+    elev_dur_h = _current_elevation_duration(
+        hist, now, baseline_low, margin, max_gap_sec=2.0 * 3600.0
+    ) / 3600.0
+
+    info["baseline_low"] = baseline_low
+    info["floor_1h"] = floor_1h
+    info["floor_3h"] = floor_3h
+    info["floor_6h"] = floor_6h
+    info["floor_sust"] = floor_sust
+    info["persistence_h"] = persistence_h
+    info["max_spike_h"] = max_spike_h
+    info["completed_spikes"] = len(recent_spikes)
+    info["elev_dur_h"] = elev_dur_h
+
+    # Learned spike envelope: completed temporary spikes in the lookback window show how high
+    # temporary usage has gone and come back down. While the current elevation is no higher than
+    # the tallest such spike (plus a small tolerance) and has not lasted longer than the learned
+    # allowance, a fast rise above 70% is consistent with a known temporary spike, so the runaway
+    # fast paths stay quiet. Rising above the envelope, lasting past the allowance (sustained
+    # rule), or reaching the 85% hard threshold still alerts.
+    max_spike_gib = max((ep[0] for ep in recent_spikes), default=None)
+    within_learned_spike = bool(
+        max_spike_gib is not None
+        and baseline_low is not None
+        and (used - baseline_low) <= (max_spike_gib + SPIKE_HEIGHT_TOL_GIB) * GIB
+        and elev_dur_h <= persistence_h + 1e-6
+    )
+    info["max_spike_gib"] = max_spike_gib
+    info["within_learned_spike"] = within_learned_spike
+
+    # 3a. Runaway fast path: 1h floor > baseline_low + margin AND pct >= 70 AND rising fast
+    # Independent of persistence_h, except inside the learned spike envelope (see above).
+    if baseline_low is not None and floor_1h is not None and not within_learned_spike:
+        if (floor_1h > baseline_low + margin) and (pct >= RUNAWAY_PCT) and rising_1h and rate_1h > 0.0:
+            eta_warn = max(0.0, warn_bytes - used) / rate_1h
+            if eta_warn < RUNAWAY_ETA_H * 3600.0:
+                elev_gib = (floor_1h - baseline_low) / GIB
+                info["rule"] = "runaway"
+                return (
+                    1,
+                    f"runaway growth: floor of last {RUNAWAY_WIN_H:.0f}h is {elev_gib:.1f} GiB above "
+                    f"baseline and rising ~{rate_1h * 3600.0 / GIB:.1f} GiB/h, "
+                    f"{DISK_WARN:.0f}% in ~{eta_warn / 3600.0:.1f}h",
+                    info,
+                )
+
+    # Also keep cold-start runaway as a safety net when pct >= 80 even if baseline_low already started high
+    # The 1h floor must be above baseline_low + margin as well, otherwise a temporary jump to
+    # 80-85% that stays flat (or is cleaned up later) looks like a runaway while it rises.
+    if (pct >= COLD_RUNAWAY_PCT and rising_1h and rate_1h > 0.0 and not within_learned_spike
+            and _floor_above_reference(hist, now, floor_1h, margin, baseline_low)):
+        eta_full = avail / rate_1h
+        if eta_full < COLD_RUNAWAY_ETA_H * 3600.0:
+            info["rule"] = "high_runaway"
+            return (
+                1,
+                f"runaway growth: rising ~{rate_1h * 3600.0 / GIB:.1f} GiB/h over last 1h, "
+                f"full in ~{eta_full / 3600.0:.1f}h",
+                info,
+            )
+
+    # 3b. Adaptive sustained elevation: persistence_h floor > baseline_low + margin AND actively growing
+    # Note: "elevated and flat" (e.g. a permanent one-off restore jump or flat plateau) has
+    # still_growing=False and must NOT warn unless hard threshold or baseline trend fires.
+    elevated_sust = bool(
+        baseline_low is not None and floor_sust is not None and floor_sust > baseline_low + margin
+    )
+    rate_sust = 0.0
+    growing_sust = False
+    eta_sust = None
+    if elevated_sust:
+        rate_sust, growing_sust = _sustained_fill_rate(win_sust, now, usable, win_sec=sust_win_sec)
+        if growing_sust and rate_sust > 0.0:
+            proj_from = floor_1h if floor_1h is not None else used
+            eta_sust = max(0.0, warn_bytes - proj_from) / rate_sust
+            if (eta_sust < ETA_H * 3600.0) or (pct >= SUST_PCT_WARN):
+                elev_gib = (floor_sust - baseline_low) / GIB
+                info["rule"] = "sustained"
+                if max_spike_h is not None and persistence_h > SUST_WIN_H + 1e-6:
+                    win_desc = f"last {persistence_h:.1f}h (learned from past spikes up to {max_spike_h:.1f}h)"
+                else:
+                    win_desc = f"last {persistence_h:.1f}h"
+                return (
+                    1,
+                    f"sustained growth: floor of {win_desc} is {elev_gib:.1f} GiB above "
+                    f"baseline and rising ~{rate_sust * 3600.0 / GIB:.1f} GiB/h, "
+                    f"{DISK_WARN:.0f}% in ~{eta_sust / 3600.0:.1f}h",
+                    info,
+                )
+
+    # --- 4. Baseline / low-water trend (>= 24h span and >= 12 buckets) ---
+    if best_base is not None and best_base["eta_sec"] is not None:
+        if best_base["eta_sec"] < BASE_ETA_D * 86400.0:
+            slope_d = best_base["slope"] * 86400.0 / GIB
+            eta_d = best_base["eta_sec"] / 86400.0
+            info["rule"] = "baseline"
+            return (
+                1,
+                f"baseline trend +{slope_d:.1f} GiB/day ({best_base_label}), "
+                f"reaches {DISK_WARN:.0f}% in ~{eta_d:.1f}d",
+                info,
+            )
+
+    # --- 5. Healthy (sev 0) with informative context ---
+    if baseline_low is not None and used > baseline_low + margin:
+        peak_gib = (used - baseline_low) / GIB
+        dur_s = f"{elev_dur_h:.1f}h" if elev_dur_h >= 0.05 else "under 0.1h"
+        if elevated_sust:
+            if growing_sust and eta_sust is not None:
+                return (
+                    0,
+                    f"elevated +{peak_gib:.1f} GiB for {dur_s}, growing slowly "
+                    f"(ETA {DISK_WARN:.0f}% ~{eta_sust / 3600.0:.1f}h; {base_summary})",
+                    info,
+                )
+            return (
+                0,
+                f"elevated +{peak_gib:.1f} GiB for {dur_s} but flat (not growing; {base_summary})",
+                info,
+            )
+        if max_spike_h is not None:
+            return (
+                0,
+                f"elevated +{peak_gib:.1f} GiB for {dur_s}, within past temporary-spike "
+                f"pattern (allowance {persistence_h:.1f}h; past spikes up to {max_spike_h:.1f}h; {base_summary})",
+                info,
+            )
+        # Nothing learned yet: do not claim a past pattern that has not been observed.
+        return (
+            0,
+            f"elevated +{peak_gib:.1f} GiB for {dur_s}, shorter than the {persistence_h:.1f}h "
+            f"sustained-growth allowance (no completed temporary spikes recorded yet; {base_summary})",
+            info,
+        )
+    return 0, f"no sustained growth ({base_summary})", info
+
+
+def old_disk_sev(now, avail, pct, old_hist, used):
+    """Exact reimplementation of the original 6h first-to-last disk rule (for backtest comparison only)."""
+    h = [x for x in old_hist if now - x[0] <= 6 * 3600] + [[now, used]]
+    eta = None
+    if len(h) >= 2 and now - h[0][0] >= 1800:
+        rate = (h[-1][1] - h[0][1]) / (h[-1][0] - h[0][0])
+        if rate > 0:
+            eta = avail / rate
+    sev = 2 if pct >= DISK_CRIT else 1 if (pct >= DISK_WARN or (eta is not None and eta < ETA_H * 3600)) else 0
+    return sev, h, eta
+
+
+# ---------------------------------------------------------------------------
+# Live checks (disk + pool) and delivery
+# ---------------------------------------------------------------------------
+
+def disk_checks(now, hist, dry=False):
     seen, out = {}, []
     for p in ["/", H, "/workspace"]:
-        try: s = os.statvfs(p); dev = os.stat(p).st_dev
-        except OSError: continue
+        try:
+            s = os.statvfs(p)
+            dev = os.stat(p).st_dev
+        except OSError:
+            continue
         seen.setdefault(dev, (p, s))
     for dev, (p, s) in seen.items():
-        tot = s.f_blocks * s.f_frsize; avail = s.f_bavail * s.f_frsize
-        used = tot - s.f_bfree * s.f_frsize; pct = 100 * used / (used + avail) if used + avail else 0
-        key = f"disk:{dev}"; h = [x for x in hist.get(key, []) if now - x[0] <= 6 * 3600] + [[now, used]]
-        hist[key] = h
-        eta = None
-        if len(h) >= 2 and now - h[0][0] >= 1800:
-            rate = (h[-1][1] - h[0][1]) / (h[-1][0] - h[0][0])  # bytes/s over last <=6h
-            if rate > 0: eta = avail / rate
-        sev = 2 if pct >= DISK_CRIT else 1 if (pct >= DISK_WARN or (eta is not None and eta < ETA_H * 3600)) else 0
-        eta_s = f"full in ~{eta/3600:.1f}h (~{et(now+eta)})" if eta else "no recent growth"
-        msg = (f"Disk {p} (dev {dev}) {pct:.1f}% used, {avail/2**30:.1f} GiB free of {tot/2**30:.1f} GiB; {eta_s}")
+        tot = s.f_blocks * s.f_frsize
+        avail = s.f_bavail * s.f_frsize
+        used = tot - s.f_bfree * s.f_frsize
+        pct = 100 * used / (used + avail) if used + avail else 0
+        key = f"disk:{dev}"
+        legacy_h = hist.get(key, [])
+        samples = _load_and_record_mount_history(HIST_DIR, p, now, used, avail, tot, pct, legacy_h, dry=dry)
+        # Keep legacy history.json rolling buffer updated for backwards compatibility
+        hist[key] = [x for x in legacy_h if now - x[0] <= 6 * 3600] + [[now, used]]
+        sev, reason, _ = evaluate_disk(now, used, avail, tot, samples)
+        msg = f"Disk {p} (dev {dev}) {pct:.1f}% used, {avail/GIB:.1f} GiB free of {tot/GIB:.1f} GiB; {reason}"
         out.append((key, sev, msg))
     return out
 
-def pool_checks(now):
+
+def pool_checks(now, dry=False):
     try:
         r = subprocess.run([BIN + "/codexbar", "usage", "--provider", "cursor", "--source", "auto", "--format", "json"],
                            capture_output=True, text=True, timeout=120)
         data = json.loads(r.stdout)
     except Exception as e:
-        log(f"codexbar error: {e!r}"); return [], f"codexbar error: {e!r}"
+        if not dry:
+            log(f"codexbar error: {e!r}")
+        return [], f"codexbar error: {e!r}"
     out = []
     for ent in data if isinstance(data, list) else [data]:
         for w in (ent.get("usage") or {}).get("extraRateWindows") or []:
             wid = w.get("id", "")
-            if not wid.startswith("cursor-grok-bot"): continue
-            win = w.get("window") or {}; used = float(win.get("usedPercent") or 0)
+            if not wid.startswith("cursor-grok-bot"):
+                continue
+            win = w.get("window") or {}
+            used = float(win.get("usedPercent") or 0)
             mins = float(win.get("windowMinutes") or 10080)
             reset = datetime.datetime.fromisoformat(win["resetsAt"].replace("Z", "+00:00")).timestamp()
             frac = max(1e-3, min(1.0, 1 - (reset - now) / (mins * 60)))
@@ -65,54 +913,350 @@ def pool_checks(now):
             msg = (f"Grok Bot pool {wid}: {used:.1f}% used at {frac*100:.0f}% of {mins/1440:.0f}-day window; "
                    f"projected {proj:.0f}% at reset {et(reset)}")
             out.append((f"pool:{wid}", sev, msg))
-    if not out: log("no cursor-grok-bot window found")
+    if not out and not dry:
+        log("no cursor-grok-bot window found")
     return out, None
+
 
 def deliver(msg, dry):
     cmds = [[BIN + "/notify-bot", "coding", "-f", "risk-watch", "-m", "none", "-s", "risk-watch", msg],
             [BIN + "/hermes-ping", f"box: {msg}"]]
     for c in cmds:
-        if dry: print("DRY-RUN would run:", " ".join(json.dumps(x) if " " in x else x for x in c)); continue
+        if dry:
+            print("DRY-RUN would run:", " ".join(json.dumps(x) if " " in x else x for x in c))
+            continue
         try:
             r = subprocess.run(c, capture_output=True, text=True, timeout=180)
             log(f"sent via {os.path.basename(c[0])} rc={r.returncode}")  # output not logged (no secrets)
-        except Exception as e: log(f"send error {os.path.basename(c[0])}: {e!r}")
+        except Exception as e:
+            log(f"send error {os.path.basename(c[0])}: {e!r}")
+
 
 def check(dry=False):
-    now = time.time(); hist = load("history.json", {}); alerts = load("alerts.json", {})
-    items = disk_checks(now, hist); p, err = pool_checks(now); items += p
-    if not dry: save("history.json", hist)
+    now = time.time()
+    hist = load("history.json", {})
+    alerts = load("alerts.json", {})
+    items = disk_checks(now, hist, dry=dry)
+    p, err = pool_checks(now, dry=dry)
+    items += p
+    if not dry:
+        save("history.json", hist)
     fired = []
     for key, sev, msg in items:
         print(f"[sev {sev}] {msg}")
         prev = alerts.get(key)
         if sev == 0:
-            alerts.pop(key, None); continue
+            alerts.pop(key, None)
+            continue
         if prev is None or sev > prev["sev"] or now - prev["t"] >= REWARN:
             fired.append(("CRITICAL" if sev == 2 else "WARNING") + f" risk-watch: {msg}")
             alerts[key] = {"sev": sev, "t": now}
-        else: alerts[key]["sev"] = max(sev, prev["sev"]) if sev >= prev["sev"] else sev
-    for m in fired: print("FIRE:", m); deliver(m, dry); not dry and log("FIRED " + m)
-    if not dry: save("alerts.json", alerts); save("last.json", {"t": now, "items": items})
-    if not fired: print("no warning fired")
+        else:
+            alerts[key]["sev"] = max(sev, prev["sev"]) if sev >= prev["sev"] else sev
+    for m in fired:
+        print("FIRE:", m)
+        deliver(m, dry)
+        if not dry:
+            log("FIRED " + m)
+    if not dry:
+        save("alerts.json", alerts)
+        save("last.json", {"t": now, "items": items})
+    if not fired:
+        print("no warning fired")
+
+
+# ---------------------------------------------------------------------------
+# Backtest & disk-report subcommands (read-only, no state writes, no sends)
+# ---------------------------------------------------------------------------
+
+def backtest_csv(csv_path, mount_filter=None, stream=None):
+    """Replay CSV samples in time order through both old and new algorithms."""
+    out = stream if stream is not None else sys.stdout
+    rows = read_csv_samples(csv_path, mount_filter=mount_filter)
+    by_mount = {}
+    for s in rows:
+        by_mount.setdefault(s[1], []).append(s)
+    results = {}
+    for mnt in sorted(by_mount):
+        m_rows = by_mount[mnt]
+        old_h = []
+        seen_samples = []
+        m_res = []
+        for s in m_rows:
+            epoch, _, used, avail, tot, _ = s
+            usable = used + avail
+            pct = (100.0 * used / usable) if usable > 0 else 0.0
+            old_sev, old_h, _ = old_disk_sev(epoch, avail, pct, old_h, used)
+            seen_samples.append(s)
+            new_sev, reason, info = evaluate_disk(epoch, used, avail, tot, seen_samples)
+            ts_str = iso_et(epoch)
+            line = f"{ts_str}  {mnt}  {pct:5.1f}%  old={old_sev}  new={new_sev}  {reason}"
+            print(line, file=out)
+            m_res.append({
+                "epoch": epoch,
+                "iso_time_ET": ts_str,
+                "mount": mnt,
+                "pct": pct,
+                "old_sev": old_sev,
+                "new_sev": new_sev,
+                "reason": reason,
+                "rule": info.get("rule"),
+            })
+        results[mnt] = m_res
+    return results
+
+
+def _detect_temp_spikes(samples, now=None, lookback_days=None):
+    """Identify completed temporary spike episodes above local low-water baseline + margin.
+
+    An episode is "completed" only when usage subsequently returns to within margin of
+    both the current local baseline and its pre-spike baseline (so spikes still in progress
+    and permanent step jumps / staircases are excluded). Episodes broken by large sampling
+    gaps (> 2 * BUCKET_SEC) are excluded so outages never fabricate long spike durations.
+
+    Returns list of (height_gib, duration_sec, start_ts, end_ts).
+    """
+    if now is not None:
+        if lookback_days is not None:
+            ctx_cut = now - (lookback_days + 1.0) * 86400.0
+            work = [s for s in samples if ctx_cut <= s[0] <= now + 1e-6]
+        else:
+            work = [s for s in samples if s[0] <= now + 1e-6]
+    else:
+        work = samples
+
+    if len(work) < 3:
+        return []
+    buckets = _low_water_buckets(work, BUCKET_SEC)
+    if not buckets:
+        return []
+
+    n_b = len(buckets)
+    b_times = [b[0] for b in buckets]
+    b_vals = [b[1] for b in buckets]
+    overall_med = _median(b_vals)
+
+    # Precompute local low-water baseline per hourly bucket using a +/- 24h sliding window
+    # (excluding the bucket itself) so even long (5-10h) spikes remain < 50% of the window.
+    local_base_by_bucket = {}
+    lo24 = 0
+    hi24 = 0
+    lo48 = 0
+    hi48 = 0
+    for idx in range(n_b):
+        bt = b_times[idx]
+        while lo24 < n_b and b_times[lo24] < bt - 24.0 * 3600.0:
+            lo24 += 1
+        while hi24 < n_b and b_times[hi24] <= bt + 24.0 * 3600.0:
+            hi24 += 1
+        local = [b_vals[k] for k in range(lo24, hi24) if k != idx]
+        if len(local) < 3:
+            while lo48 < n_b and b_times[lo48] < bt - 48.0 * 3600.0:
+                lo48 += 1
+            while hi48 < n_b and b_times[hi48] <= bt + 48.0 * 3600.0:
+                hi48 += 1
+            local = [b_vals[k] for k in range(lo48, hi48) if k != idx]
+        local_base_by_bucket[bt] = _median(local) if local else overall_med
+
+    spiking = []
+    bases = []
+    margins = []
+    for s in work:
+        t, _, used, avail, _, _ = s
+        usable = used + avail
+        margin = max(ELEV_MARGIN_GIB * GIB, (ELEV_MARGIN_PCT / 100.0) * usable)
+        cur_b = int(t // BUCKET_SEC) * float(BUCKET_SEC)
+        base = local_base_by_bucket.get(cur_b, overall_med)
+        spiking.append((used > base + margin, used - base))
+        bases.append(base)
+        margins.append(margin)
+
+    max_gap = 2.0 * float(BUCKET_SEC)
+    episodes = []
+    i = 0
+    n = len(work)
+    while i < n:
+        if not spiking[i][0]:
+            i += 1
+            continue
+        j = i
+        max_h = 0.0
+        interior_gap = False
+        while j < n and spiking[j][0]:
+            if j > i and (work[j][0] - work[j - 1][0]) > max_gap:
+                interior_gap = True
+                break
+            if spiking[j][1] > max_h:
+                max_h = spiking[j][1]
+            j += 1
+        pre_gap = (i > 0 and (work[i][0] - work[i - 1][0]) > max_gap)
+        if (not interior_gap) and (not pre_gap) and (j < n) and (not spiking[j][0]):
+            # Must return to within margin of pre-spike baseline (excludes permanent jumps)
+            if work[j][2] <= bases[i] + margins[i]:
+                t_first = work[i][0]
+                t_last = work[j - 1][0]
+                left_pad = min(INTERVAL, t_first - work[i - 1][0]) if i > 0 else 0.0
+                right_pad = min(INTERVAL, work[j][0] - t_last)
+                dur = (t_last - t_first) + 0.5 * (left_pad + right_pad)
+                episodes.append((max_h / GIB, dur, t_first, t_last))
+        i = j
+
+    if now is not None and lookback_days is not None:
+        ret_cut = now - lookback_days * 86400.0
+        episodes = [ep for ep in episodes if ep[3] >= ret_cut]
+    return episodes
+
+
+def disk_report(file_path=None, mount_filter=None, hist_dir=None, stream=None):
+    """Print informational history span, baseline slope, and temporary-spike stats."""
+    out = stream if stream is not None else sys.stdout
+    hdir = hist_dir if hist_dir is not None else HIST_DIR
+    by_mount = {}
+    if file_path:
+        for s in read_csv_samples(file_path, mount_filter=mount_filter):
+            by_mount.setdefault(s[1], []).append(s)
+    else:
+        if os.path.isdir(hdir):
+            csvs = sorted(
+                fn for fn in os.listdir(hdir)
+                if fn.endswith(".csv") and fn != "seed.csv"
+            )
+            for fn in csvs:
+                for s in read_csv_samples(os.path.join(hdir, fn), mount_filter=mount_filter):
+                    by_mount.setdefault(s[1], []).append(s)
+            seed_p = os.path.join(hdir, "seed.csv")
+            if not by_mount and os.path.exists(seed_p):
+                for s in read_csv_samples(seed_p, mount_filter=mount_filter):
+                    by_mount.setdefault(s[1], []).append(s)
+
+    if not by_mount:
+        print("No disk history samples found.", file=out)
+        return
+
+    for mnt in sorted(by_mount):
+        samples = _merge_samples(by_mount[mnt])
+        t0, t1 = samples[0][0], samples[-1][0]
+        span_h = (t1 - t0) / 3600.0
+        _, _, used, avail, tot, _ = samples[-1]
+        usable = used + avail
+        pct = (100.0 * used / usable) if usable > 0 else 0.0
+        warn_bytes = (DISK_WARN / 100.0) * usable
+
+        buckets = _low_water_buckets(samples, BUCKET_SEC)
+        long_b = [b for b in buckets if b[0] >= t1 - BASE_LONG_D * 86400.0]
+        short_b = [b for b in buckets if b[0] >= t1 - BASE_SHORT_H * 3600.0]
+        bl = _analyze_baseline_window(long_b, t1, usable, warn_bytes)
+        bs = _analyze_baseline_window(short_b, t1, usable, warn_bytes)
+
+        print(f"Mount: {mnt}", file=out)
+        print(f"  Samples:  {len(samples)} ({len(buckets)} hourly buckets)", file=out)
+        print(f"  Span:     {iso_et(t0)} .. {iso_et(t1)} ({span_h:.1f}h / {span_h/24.0:.2f}d)", file=out)
+        print(f"  Current:  {pct:.1f}% ({used/GIB:.1f} GiB used, {avail/GIB:.1f} GiB free of {tot/GIB:.1f} GiB)", file=out)
+        if bl:
+            sl_d = bl["slope"] * 86400.0 / GIB
+            eta_s = f", ETA {DISK_WARN:.0f}% ~{bl['eta_sec']/86400.0:.1f}d" if (bl["eta_sec"] is not None and bl["slope"] > 0) else ""
+            sig_s = "significant" if bl["significant"] else "not significant"
+            print(f"  Baseline (long {bl['span_h']:.1f}h):  {sl_d:+.2f} GiB/day ({sig_s}{eta_s})", file=out)
+        else:
+            print(f"  Baseline (long):  insufficient history (need >= {BASE_MIN_SPAN_H:.0f}h and >= {BASE_MIN_BUCKETS} buckets)", file=out)
+        if bs and (not bl or abs(bs["span_h"] - bl["span_h"]) > 1.0):
+            sl_d = bs["slope"] * 86400.0 / GIB
+            sig_s = "significant" if bs["significant"] else "not significant"
+            print(f"  Baseline (48h {bs['span_h']:.1f}h):   {sl_d:+.2f} GiB/day ({sig_s})", file=out)
+
+        spikes = _detect_temp_spikes(samples)
+        recent_spikes = _detect_temp_spikes(samples, now=t1, lookback_days=SPIKE_LOOKBACK_D)
+        persist_h, max_sp_h = _adaptive_persistence_h(recent_spikes)
+        if spikes:
+            heights = [x[0] for x in spikes]
+            durs_min = [x[1] / 60.0 for x in spikes]
+            print(
+                f"  Temp spikes: {len(spikes)} observed | "
+                f"height typical {_median(heights):.1f} GiB, max {max(heights):.1f} GiB | "
+                f"duration typical {_median(durs_min):.0f}m, max {max(durs_min):.0f}m",
+                file=out,
+            )
+        else:
+            print("  Temp spikes: 0 observed", file=out)
+        if max_sp_h is not None:
+            print(
+                f"  Sustained allowance: {persist_h:.1f}h "
+                f"(from {len(recent_spikes)} completed spikes in last {SPIKE_LOOKBACK_D:.0f}d, max {max_sp_h:.1f}h)",
+                file=out,
+            )
+        else:
+            print(
+                f"  Sustained allowance: {persist_h:.1f}h "
+                f"(default; 0 completed spikes in last {SPIKE_LOOKBACK_D:.0f}d)",
+                file=out,
+            )
+
 
 def pidalive():
-    try: pid = int(open(ST + "/pid").read()); os.kill(pid, 0); return pid
-    except Exception: return None
+    try:
+        pid = int(open(ST + "/pid").read())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return None
 
-a = sys.argv[1:] or ["check"]
-if a[0] == "check": check("--dry-run" in a or "-n" in a)
-elif a[0] == "loop":
-    open(ST + "/pid", "w").write(str(os.getpid()))
-    while True:
-        try: check()
-        except Exception as e: log(f"check error {e!r}")
-        sys.stdout.flush(); time.sleep(INTERVAL)
-elif a[0] == "start":
-    if pidalive(): print("already running pid", pidalive()); sys.exit(0)
-    subprocess.Popen(["nohup", sys.argv[0], "loop"], stdout=open(ST + "/loop.out", "a"), stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, start_new_session=True); time.sleep(1); print("started pid", pidalive())
-elif a[0] == "stop":
-    p = pidalive(); p and os.kill(p, signal.SIGTERM); print("stopped" if p else "not running")
-elif a[0] == "status": print("running pid", pidalive()) if pidalive() else print("not running")
-else: print(__doc__)
+
+def main(argv=None):
+    a = (sys.argv[1:] if argv is None else argv) or ["check"]
+    cmd = a[0]
+    if cmd == "check":
+        check("--dry-run" in a or "-n" in a)
+    elif cmd == "backtest":
+        if len(a) < 2:
+            print("Usage: risk-watch backtest FILE.csv [--mount /home/box]", file=sys.stderr)
+            sys.exit(2)
+        fpath = a[1]
+        mnt = None
+        if "--mount" in a:
+            idx = a.index("--mount")
+            if idx + 1 < len(a):
+                mnt = a[idx + 1]
+        backtest_csv(fpath, mount_filter=mnt)
+    elif cmd == "disk-report":
+        fpath = None
+        mnt = None
+        if "--file" in a:
+            idx = a.index("--file")
+            if idx + 1 < len(a):
+                fpath = a[idx + 1]
+        if "--mount" in a:
+            idx = a.index("--mount")
+            if idx + 1 < len(a):
+                mnt = a[idx + 1]
+        disk_report(file_path=fpath, mount_filter=mnt)
+    elif cmd == "loop":
+        os.makedirs(ST, exist_ok=True)
+        open(ST + "/pid", "w").write(str(os.getpid()))
+        while True:
+            try:
+                check()
+            except Exception as e:
+                log(f"check error {e!r}")
+            sys.stdout.flush()
+            time.sleep(INTERVAL)
+    elif cmd == "start":
+        if pidalive():
+            print("already running pid", pidalive())
+            sys.exit(0)
+        os.makedirs(ST, exist_ok=True)
+        subprocess.Popen(["nohup", sys.argv[0], "loop"], stdout=open(ST + "/loop.out", "a"), stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(1)
+        print("started pid", pidalive())
+    elif cmd == "stop":
+        p = pidalive()
+        p and os.kill(p, signal.SIGTERM)
+        print("stopped" if p else "not running")
+    elif cmd == "status":
+        print("running pid", pidalive()) if pidalive() else print("not running")
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

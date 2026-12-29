@@ -152,3 +152,15 @@ The box has no systemd (PID 1 is tini) and no cron. Scheduled work already runs 
 - These files live only in shared box state (`/home/box/agent-data/shared/watchdogs` and `~/.local/bin`).
 
 Reload after editing: `monit -c ~/.config/monit/monitrc -t && monit -c ~/.config/monit/monitrc reload`. Rollback: delete `conf.d/nix-gc.monitrc`, reload, optionally remove `bin/wd-nix-gc` and `~/.local/bin/nix-gc`.
+
+## Rollback detection and backup monitoring (late December 2026)
+This section supersedes the older backup schedule and "No Healthchecks.io account is configured" notes above. A Healthchecks.io account is configured. Host, account and machine names are replaced with placeholders.
+
+- **rollback-scan** (`conf.d/rollback-scan.monitrc`, `bin/wd-rollback-scan`): Monit runs it every 4 cycles (~2 min) and when Monit starts. `bin/watchdog-ensure` also launches it once per boot. It keeps a generation counter and timestamp in `~/.local/state/rollback/marker.json` and mirrors it to a VPS over SSH (`<backup-vps>:/root/<box>-generation/marker.json`, over Tailscale) and to Google Drive.
+- If the local marker is missing or older than either off-box copy, it writes `/home/box/.local/state/rollback-detected`, alerts through `wd-notify`, exits 1, and leaves the off-box markers unchanged. Bots should check for that flag before resuming work.
+- Commands: `wd-rollback-scan --status`; `--simulate-rollback` (test; sends a labeled test alert); `--clear` (only removes the flag); `--accept` (only after verifying the restored box: adopts the newest generation and clears the flag).
+- **Off-box dead-man check**: a separate machine checks the VPS marker every 10 minutes and alerts if it is older than 30 minutes. This covers a rollback to a snapshot that predates the detector itself.
+- **Service checks**: monitored processes get `if does not exist then restart`, memory limits, and "5 restarts within 15 cycles then stop", each with `wd-notify` alerts, so a crash loop or a memory hog is restarted or left stopped and reported. The unused cline-hub check was removed.
+- **Backups** (`conf.d/backups.monitrc`): primary, secondary and critical backups run every 10 cycles (~5 min) and decide by elapsed time since last success (primary >= 55 min, secondary >= 115 min, critical >= 13 min; retry >= 15 min after a failure). `backup-freshness` (hourly) reads repo snapshots; `backup-monitor` (hourly) reads local run records, independent of snapshot times; weekly canary Sunday 06:20. Details in `restic-backup.md`.
+- `legacy-archive-cleanup` (`conf.d/legacy-archive-cleanup.monitrc`, `bin/wd-legacy-archive-cleanup`): daily at 05:25. Removes only old plain `/workspace/backups/box-backup-YYYYMMDD-HHMM.tar.gz` archives and their `.part-NN` pieces. Encrypted `box-secrets-*` files stay.
+- Healthchecks.io: primary, secondary, and rollback-scan checks ping URL files in `~/.config/box-backup/`. The rollback scan pings at most every 5 min, so its check should allow about 1 hour (period 1 h) before going down.
