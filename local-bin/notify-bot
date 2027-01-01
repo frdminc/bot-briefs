@@ -50,6 +50,6 @@ HDR="Authorization: Bearer ${!KV}"; [[ -n $HV ]] && HDR="${!HV}"
 # URL and auth header go to curl via --config on stdin, never argv (/proc/*/cmdline is world-readable).
 cfg_q() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
 T=$(mktemp); code=$(printf 'url = %s\nheader = %s\n' "$(cfg_q "${!UV}")" "$(cfg_q "$HDR")" |
-  curl -sS -K - -o "$T" -w '%{http_code}' -X POST -H "Content-Type: application/json" --data "$BODY") || true
+  curl -sS --connect-timeout 10 --max-time 30 -K - -o "$T" -w '%{http_code}' -X POST -H "Content-Type: application/json" --data "$BODY") || true
 cat "$T" 2>/dev/null; rm -f "$T"; echo; echo "HTTP $code"
 [[ $code == 2* ]]

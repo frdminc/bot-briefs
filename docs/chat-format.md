@@ -69,3 +69,9 @@ Bold-italic numbers stay readable whether or not the chat app renders ordered li
 Report files that the dashboard parses (`report-to-items`, `brief import`) keep the original shape:
 `**Most urgent:** ...`, section headers `**1. Title**`, item lines `1.1 text`. Only the chat post uses the
 format above. If a bot writes one file for both, write the dashboard shape to the file and convert for chat.
+
+## Decisions and drafts
+- Present drafts and other items that need the user's decision (for example, a reply ready to post) as a picklist, not only as prose. Show the full draft before presenting the choices.
+- Every picklist ends with an additional "Other" free-text option, after all the regular options and without replacing any of them. A longer list is acceptable.
+- Unless there is a good reason not to, include an option to do the work and finish it, with a label that says exactly what the choice authorizes.
+- Use code blocks only for text the user must copy and paste themselves, not for things the assistant can post or do itself.

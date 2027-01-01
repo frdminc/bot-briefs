@@ -46,10 +46,6 @@ Collected 2026-10-14 from the box (Project Bot / One-offs work). Coding bot agen
 - Secret names (env, never print): AGENT_WEBHOOK_CODING_URL/_KEY[/_HEADER]; project-bot uses AGENT_WEBHOOK_PROJECT_BOT_* or the legacy unsuffixed AGENT_WEBHOOK_URL/_KEY/_HEADER.
 - Coding bot webhook routine draft: /home/box/agent-data/shared/agent-webhook/coding/routine-prompt.md.
 
-## 8. Forgejo (forgejo.mit.edu) and Hyades CI (2026-10-14)
-- Skill `forgejo-box` (/home/box/agent-data/shared/forgejo-box/skill/forgejo-box) plus `forgejo` (~/src/ade/skills/forgejo) and `forgejo-ci` (~/src/loopback-port-shim/skills/forgejo-ci), symlinked into ~/.claude, ~/.gemini, ~/.cursor, ~/.cline, ~/.agents skills.
-- Wrappers on PATH: forgejo-api, git-forgejo, tea-forgejo (tea 0.16.0 in ~/.local/bin), forgejo-mirror-github; secret name FORGEJO_TOKEN (env, never print). Shim: ~/.local/lib/portshim.so.
-
 ## acp-run source (2026-10-14)
 - ~/.local/bin/acp-run is a symlink to ~/src/ade/tools/acp-run/acp-run (same as the operator's Mac). Update with `git -C ~/src/ade pull`. The old installed copy and backups remain in ~/.local/share/acp-run (acp-run.bak-pre-repo-merge = last box-only version).
 - Box behavior comes from auto-detect in the repo script: agy uses ~/.local/bin/refined-antigravity-acp (override ACP_RUN_AGY_CMD / ACP_RUN_AGY_SERVER), yolo via session mode; cline uses ~/.local/bin/cline (Node 22 wrapper; override ACP_RUN_CLINE_CMD); agy gets ~/.gemini/GEMINI.md as _meta.systemPrompt.

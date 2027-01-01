@@ -23,7 +23,7 @@ export GIT_TERMINAL_PROMPT=0
 gitr() { # git with the right one-off auth for this repo's origin
   local d="$1"; shift
   local url; url=$(git -C "$d" remote get-url origin 2>/dev/null)
-  if [[ "$url" == *forgejo.mit.edu* ]]; then
+  if [[ "$url" == *forgejo.example.org* ]]; then
     (cd "$d" && "$HOME/.local/bin/git-forgejo" "$@")
   elif [[ "$url" == *github.com* ]] && [ -z "$(git -C "$d" config --local credential.helper)" ]; then
     git -C "$d" -c credential.helper= \
@@ -154,8 +154,8 @@ for d in "${REPOS[@]}"; do
   name=$(basename "$d"); url=$(git -C "$d" remote get-url origin 2>/dev/null | sed -E 's#https://[^@/]*@#https://#')
   echo "=== REPO $d"
   echo "origin: ${url:-NONE}"
-  if [ -z "$url" ] || ! [[ "$url" =~ github.com|forgejo.mit.edu ]]; then echo "status: NO_KNOWN_REMOTE"; continue; fi
-  if [[ "$url" == *forgejo.mit.edu* ]]; then echo "status: SKIPPED_FORGEJO (forgejo.mit.edu fetching dropped 2026-12-29)"; continue; fi
+  if [ -z "$url" ] || ! [[ "$url" =~ github.com|forgejo.example.org ]]; then echo "status: NO_KNOWN_REMOTE"; continue; fi
+  if [[ "$url" == *forgejo.example.org* ]]; then echo "status: SKIPPED_FORGEJO (forgejo.example.org fetching dropped 2026-12-29)"; continue; fi
 
   # 1. snapshot uncommitted work (tracked diffs + untracked files), never modify it
   dirty=$(git -C "$d" status --porcelain=v1 --untracked-files=all | grep -v '^!!' || true)

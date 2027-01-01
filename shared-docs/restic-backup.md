@@ -91,3 +91,14 @@ This section supersedes older schedule, lock and restore notes above. Identifyin
 - URL files (0600, dir 0700): `~/.config/box-backup/healthcheck-url` (primary), `healthcheck-url-secondary`, `healthcheck-url-rollback`. Never log or echo the URLs.
 - Primary and secondary backups send `/start` after taking the lock, a success ping at the end, `/fail` on failure, and `/3` on rc=3 warnings. A run that exits because another run holds the lock does not ping. Critical backups do not ping, so they cannot hide a missed full backup.
 - The rollback scan pings its check on ok runs, and `/fail` when a rollback is detected or while the rollback marker remains. If neither off-box mirror is reachable it sends no ping, so the check goes late and alerts.
+
+## Backup recovery update (2026-12-30)
+
+This section supersedes the earlier note that the secondary repository prefers the tailnet.
+
+- **Secondary SSH route:** if the userspace tailscaled daemon restarts after a box pause, it can interrupt an in-flight SFTP upload. The secondary backup therefore uses the VPS's SSH route at `<backup-vps>`, keeping the same pinned host key. The tailnet route remains available as an override.
+- **Retries and stale locks:** before each secondary run, remove only stale restic locks with `restic unlock` (never `--remove-all`). If the SSH connection is lost, wait 20 seconds, remove stale locks, and retry once.
+- **Separate critical lock:** critical backups use their own `~/.local/state/box-backup-locks/critical.lock`, so a primary backup that starts at the same time (for example, after a box pause) does not make the critical backup skip. restic itself allows concurrent backups to one repository; forget/prune takes the exclusive lock and waits with `--retry-lock`.
+- **Recovery alerts:** a successful critical backup with clean cleanup sends a success notification, which closes an earlier failure alert.
+- **SSH recovery data:** both primary and secondary full backups save the root-only SSH recovery directory `/home/box/.local/share/watchdog-recovery/ssh` as a private archive (mode 0600), preserving ownership and permissions. The original directory is unchanged. If staging fails, the backup reports the excluded directory as a warning. `box-restore.sh --apply-system` restores this archive before starting Monit and the watchdog, only if the destination does not exist.
+- **GitHub CLI credentials:** encrypted full backups include the GitHub CLI configuration and the global Git configuration. Critical backups also include the private GitHub CLI recovery copy. Treat these backups as secret.

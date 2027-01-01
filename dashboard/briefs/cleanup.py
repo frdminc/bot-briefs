@@ -89,7 +89,7 @@ RULE_HELP = {
     "nextdoor": "Everything from Nextdoor.",
     "skej-2d": "Skej scheduling-assistant mail older than 2 days.",
     "newsletter-a-14d": "<newsletter sender A> mail older than 14 days.",
-    "wordpress-club-wiki": "WordPress notifications from the club wiki.",
+    "wordpress-legacy-club-wiki": "WordPress notifications from the legacy domain.",
     "beehiiv": "Everything sent through beehiiv newsletters.",
     "newsletter-b-14d": "<newsletter sender B> bulletin older than 14 days.",
     "google-marketing-7d": "Google One / Maps / generic Google marketing older than 7 days.",

@@ -1,20 +1,45 @@
 #!/usr/bin/env bash
 # Idempotent boot/shell hook: make sure monit and its guardian are running.
-RC=/home/box/.config/monit/monitrc; mkdir -p /home/box/.local/state/watchdogs
-monit -c $RC status >/dev/null 2>&1 || monit -c $RC >/dev/null 2>&1
-flock -n /home/box/.local/state/watchdogs/guardian.lock true 2>/dev/null && \
-  setsid nohup /home/box/agent-data/shared/watchdogs/bin/watchdog-guardian >/dev/null 2>&1 < /dev/null &
+export PATH="$PATH:/home/box/.local/bin:/usr/local/bin:/usr/bin:/bin"
+B=/home/box/agent-data/shared/watchdogs/bin
+ST=/home/box/.local/state/watchdogs
+mkdir -p "$ST" /home/box/.local/share/tailscale /home/box/.beeper/logs
+
+# Double-fork so neither the helper nor the guardian keeps the calling shell waiting.
+detach() { ( setsid nohup "$@" >/dev/null 2>&1 < /dev/null & ); }
+
+pid=$(cat "$ST/monit.pid" 2>/dev/null || true)
+if command -v monit >/dev/null 2>&1; then
+  if ! { [[ $pid =~ ^[0-9]+$ ]] && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = monit ]; }; then
+    # Starting or checking monit can block; keep the interactive shell responsive.
+    detach "$B/monit-install" --start
+  fi
+fi
+if ! "$B/monit-install" --check; then
+  detach "$B/monit-install"
+fi
+if flock -n "$ST/guardian.lock" true 2>/dev/null; then
+  detach "$B/watchdog-guardian"
+fi
 # drop-watch: no-model watcher for the second user's drop folder (added 2026-10-25); flock inside the script keeps it single.
-setsid nohup /home/box/agent-data/shared/watchdogs/bin/drop-watch >/dev/null 2>&1 < /dev/null &
+detach "$B/drop-watch"
 # 2026-12-28: run the rollback scan once per boot, as soon as the startup hook runs.
-RB=/home/box/agent-data/shared/watchdogs/bin/wd-rollback-scan
+RB=$B/wd-rollback-scan
 RS=/home/box/.local/state/rollback
 if [ -x "$RB" ]; then
   mkdir -p "$RS"
   BID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)
   if [ -n "$BID" ] && [ "$(cat "$RS/boot-checked" 2>/dev/null || true)" != "$BID" ]; then
     echo "$BID" > "$RS/boot-checked"
-    setsid nohup "$RB" >/dev/null 2>&1 < /dev/null &
+    detach "$RB"
   fi
+fi
+# 2026-12-31: cheap startup trigger if the ledger venv disappeared.
+# The guardian and Monit perform full health checks to detect broken environments.
+if [ -x "$B/ledger-venv-ensure" ] && { [ ! -x /home/box/agent-data/shared/ledger/.venv/bin/python ] || [ ! -x /home/box/agent-data/shared/ledger/.venv/bin/bean-check ]; }; then
+  detach "$B/ledger-venv-ensure" --background
+fi
+if [ -x "$B/hledger-ensure" ] && [ ! -x /home/box/.local/bin/hledger ]; then
+  detach "$B/hledger-ensure" --background
 fi
 exit 0

@@ -1,74 +1,123 @@
 #!/usr/bin/env bash
 # Functional tailscaled check (monit "check program"). Exit 0 = healthy or tolerated, 1 = restart wanted.
-# Healthy if: local API answers AND (a usually-online peer answers tailscale ping) AND the Serve URL answers via SOCKS.
-# Restart only after failures sustained >= 4 min (rides out the 05:00-05:05 ET home-network reboot blips);
-# wd-svc adds restart backoff on top.
+# After a box pause the control long-poll is stale until tailscaled reconnects.
+# 2026-12-31 behavior:
+#   - Reads BackendState, Self.Online and Health from "tailscale status --json" (no text parsing).
+#   - Checks the data plane separately (tailscale ping to an always-on peer, Serve URL via SOCKS).
+#   - Failure time is counted on the monotonic clock, which does not advance while the box is paused.
+#   - Post-pause grace: no restart within WD_TS_PAUSE_GRACE (300 s) after a pause, detected from
+#     ~/.local/state/watchdogs/last-pause or a new tailscaled "time jump detected" line.
+#   - Control plane offline while the data plane still works: restart only after WD_TS_CONTROL_SUSTAIN
+#     (900 s) of awake failure. Data plane broken or daemon unresponsive: restart after WD_TS_SUSTAIN (300 s).
+#   - ss -K (kill stale control connections) is still tried once per failure episode before any restart.
 export PATH=/home/box/.local/bin:/usr/bin:/bin
 TS="tailscale --socket=/home/box/.local/share/tailscale/tailscaled.sock"
+TSLOG=/home/box/.local/share/tailscale/tailscaled.log
 ST=/home/box/.local/state/watchdogs; F=$ST/ts-health.firstfail; LOG=$ST/watchdog.log
 PEERS="<TAILNET-IP> <TAILNET-IP>"   # an always-on peer, the VPS. Not the Mac (laptop).
 URL=https://grok-bot-box.<tailnet>.ts.net/
-why=""
-if ! timeout 15 $TS status --peers=false >/dev/null 2>&1; then why="local API unresponsive"
-elif ! timeout 15 $TS status --json 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);sys.exit(0 if d.get("BackendState")=="Running" and d["Self"].get("Online") else 1)'; then
-  why="control plane offline (Self.Online=false: no netmap, peers cannot reach this node)"
-else
-  ok=0; for p in $PEERS; do timeout 20 $TS ping -c 2 --timeout 5s "$p" >/dev/null 2>&1 && { ok=1; break; }; done
-  [ $ok = 1 ] || why="no peer answers tailscale ping ($PEERS)"
-  if [ -z "$why" ]; then
-    code=$(curl -s -o /dev/null -w '%{http_code}' -m 15 --socks5-hostname localhost:1055 "$URL")
-    [ "$code" = 200 ] || why="Serve URL via SOCKS returned '$code'"
+PAUSE_GRACE=${WD_TS_PAUSE_GRACE:-300}
+SUSTAIN=${WD_TS_SUSTAIN:-300}
+CONTROL_SUSTAIN=${WD_TS_CONTROL_SUSTAIN:-900}
+log(){ echo "$(date '+%F %T %Z') [tailscaled] $*" >> $LOG; }
+mono(){ awk '{printf "%d", $1}' /proc/uptime; }
+now_m=$(mono); now_w=$(date +%s)
+
+# --- pause detection (awake seconds since the last pause ended; empty if unknown) ---
+since_pause=""
+tj=$(grep "time jump detected" $TSLOG 2>/dev/null | tail -1 | awk '{print $1" "$2}')
+if [ -n "$tj" ]; then
+  t=$(date -d "$tj" +%s 2>/dev/null || echo "")
+  [ -n "$t" ] && since_pause=$((now_w - t))
+fi
+if [ -f $ST/last-pause ]; then
+  pe=$(awk '{print $3}' $ST/last-pause)
+  if [[ $pe =~ ^[0-9]+$ ]]; then
+    d=$((now_w - pe)); [ -z "$since_pause" ] || [ $d -lt $since_pause ] && since_pause=$d
   fi
 fi
+
+# --- checks ---
+why=""; kind=""   # kind: daemon | data | control
+js=$(timeout 10 $TS status --json 2>/dev/null)
+if ! timeout 10 $TS status --peers=false >/dev/null 2>&1 || [ -z "$js" ]; then
+  why="local API unresponsive"; kind=daemon
+else
+  read -r backend online health < <(printf '%s' "$js" | python3 -c '
+import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    print("Unreadable ? -"); sys.exit(0)
+h=d.get("Health") or []
+print(d.get("BackendState","?"), "true" if (d.get("Self") or {}).get("Online") else "false", (h[0][:80].replace(" ","_") if h else "-"))
+')
+  if [ "$backend" != "Running" ]; then
+    why="BackendState=$backend (Health: $health)"; kind=daemon
+  else
+    data_ok=0
+    for p in $PEERS; do timeout 8 $TS ping -c 2 --timeout 4s "$p" >/dev/null 2>&1 && { data_ok=1; break; }; done
+    code=""
+    if [ $data_ok = 1 ]; then
+      code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 --socks5-hostname localhost:1055 "$URL")
+      [ "$code" = 200 ] || data_ok=0
+    fi
+    if [ $data_ok = 0 ]; then
+      why="data plane failing (peer ping or Serve URL '$code'; Self.Online=$online; Health: $health)"; kind=data
+    elif [ "$online" != "true" ]; then
+      why="control plane offline (Self.Online=false) but data plane works (Health: $health)"; kind=control
+    fi
+  fi
+fi
+
 # never-funnel guard (report only)
 if timeout 10 $TS funnel status 2>/dev/null | grep -qi 'funnel on'; then
-  echo "$(date '+%F %T %Z') [tailscaled] WARNING: Funnel is ON — dashboard must be tailnet-only" >> $LOG
+  log "WARNING: Funnel is ON — dashboard must be tailnet-only"
 fi
-now=$(date +%s)
+
 if [ -z "$why" ]; then
-  [ -f $F ] && { echo "$(date '+%F %T %Z') [tailscaled] health recovered" >> $LOG; rm -f $F; }
+  if [ -f $F ]; then log "health recovered"; rm -f $F $ST/ts-health.ssk; fi
   echo "ok"; exit 0
 fi
-[ -f $F ] || { echo $now > $F; echo "$(date '+%F %T %Z') [tailscaled] health failing: $why" >> $LOG; }
-age=$((now - $(cat $F)))
-echo "failing ${age}s: $why"
-sustain=${WD_TS_SUSTAIN:-240}; fast=""
-# Fast path (2026-10-24): after a box pause the control long-poll goes stale and tailscaled never recovers by itself.
-# If Self.Online=false AND the log shows "long-poll timed out" recently, restart after ${WD_TS_FAST_SUSTAIN:-75}s.
-case "$why" in control\ plane\ offline*)
-  tail -n 400 /home/box/.local/share/tailscale/tailscaled.log 2>/dev/null | awk '/Program starting/{n=0;next}/long-poll timed out/{n++}END{print n+0}' | { read n; [ "${n:-0}" -ge 2 ]; } && { fast=1; sustain=${WD_TS_FAST_SUSTAIN:-75}; };;
-esac
-# ss -K stopgap (2026-10-24b, upstream tailscale#12021 / PR#21834): on the fast path, before restarting, kill
-# tailscaled's established TCP/443 conns to the control IPs so it redials; only restart if still offline at $sustain.
-# WD_TS_SSK_DRYRUN=1 logs what would be killed without killing. WD_TS_SSK=0 disables. Needs passwordless sudo for ss.
+
+# state file: "<monotonic start> <consecutive failing checks> <kind>"
+if [ -f $F ]; then read -r start cnt _ < $F; else start=$now_m; cnt=0; log "health failing: $why"; fi
+[[ $start =~ ^[0-9]+$ ]] || start=$now_m
+[[ $cnt =~ ^[0-9]+$ ]] || cnt=0
+cnt=$((cnt + 1))
+echo "$start $cnt $kind" > $F
+age=$((now_m - start)); [ $age -lt 0 ] && age=0
+echo "failing ${age}s awake, $cnt checks: $why"
+
+# post-pause grace
+if [ -n "$since_pause" ] && [ $since_pause -lt $PAUSE_GRACE ]; then
+  exit 0
+fi
+
+# ss -K stopgap: once per episode, try to make tailscaled redial control before any restart.
 SSK=$ST/ts-health.ssk
-if [ "${WD_TS_SSK:-1}" = 1 ] && [ -n "$fast" ] && [ $age -lt $sustain ] && [ ! -f $SSK -o "$(cat $SSK 2>/dev/null)" != "$(cat $F)" ]; then
+if [ "${WD_TS_SSK:-1}" = 1 ] && [ "$kind" != daemon ] && [ "$(cat $SSK 2>/dev/null)" != "$start" ]; then
+  echo "$start" > $SSK
   tpid=$(pgrep -x -u "$(id -u)" tailscaled | head -1)
   ips=$( { echo 198.18.0.1; getent ahostsv4 controlplane.tailscale.com login.tailscale.com 2>/dev/null | awk '{print $1}'; } | sort -u)
-  conns=""; for ip in $ips; do
-    conns="$conns $(ss -Htnp state established dst "$ip" dport = :443 2>/dev/null | grep "pid=$tpid," | awk '{print $3"->"$4"(sendq="$2")"}' | tr '\n' ' ')"
-  done
-  conns=$(echo $conns)
-  if [ -z "$tpid" ] || [ -z "$conns" ]; then
-    echo "$(date '+%F %T %Z') [tailscaled] ss -K: no control conns found (pid=${tpid:-none}); falling through to restart path" >> $LOG
-  elif [ "${WD_TS_SSK_DRYRUN:-0}" = 1 ]; then
-    echo "$(date '+%F %T %Z') [tailscaled] ss -K DRYRUN pid=$tpid would kill: $conns" >> $LOG
-  else
-    for ip in $ips; do
-      for sp in $(ss -Htnp state established dst "$ip" dport = :443 2>/dev/null | grep "pid=$tpid," | awk '{n=split($3,a,":");print a[n]}'); do
-        sudo -n ss -K -tn state established src :"$sp" dst "$ip" dport = :443 >/dev/null 2>&1; rc=$?
-        echo "$(date '+%F %T %Z') [tailscaled] ss -K pid=$tpid sport=$sp dst=$ip:443 rc=$rc" >> $LOG
-      done
+  killed=0
+  for ip in $ips; do
+    for sp in $(ss -Htnp state established dst "$ip" dport = :443 2>/dev/null | grep "pid=$tpid," | awk '{n=split($3,a,":");print a[n]}'); do
+      sudo -n ss -K -tn state established src :"$sp" dst "$ip" dport = :443 >/dev/null 2>&1 && killed=$((killed+1))
     done
-    echo "$(date '+%F %T %Z') [tailscaled] ss -K done (killed: $conns); waiting ${WD_TS_SSK_WAIT:-20}s" >> $LOG
-    sleep ${WD_TS_SSK_WAIT:-20}
-    if timeout 15 $TS status --json 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);sys.exit(0 if d["Self"].get("Online") else 1)'; then
-      echo "$(date '+%F %T %Z') [tailscaled] recovered after ss -K (no restart)" >> $LOG
-      rm -f $F $SSK; echo "recovered via ss -K"; exit 0
+  done
+  log "ss -K pid=${tpid:-none}: killed $killed control connection(s); waiting ${WD_TS_SSK_WAIT:-10}s"
+  if [ $killed -gt 0 ]; then
+    sleep ${WD_TS_SSK_WAIT:-10}
+    if timeout 10 $TS status --json 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);sys.exit(0 if d.get("BackendState")=="Running" and d["Self"].get("Online") else 1)'; then
+      log "recovered after ss -K (no restart)"; rm -f $F $SSK; echo "recovered via ss -K"; exit 0
     fi
-    echo "$(date '+%F %T %Z') [tailscaled] still offline after ss -K; restart at ${sustain}s if not recovered" >> $LOG
   fi
-  cat $F > $SSK
 fi
-if [ $age -ge $sustain ]; then rm -f $F $SSK; exit 1; fi
+
+need=$SUSTAIN; [ "$kind" = control ] && need=$CONTROL_SUSTAIN
+if [ $age -ge $need ] && [ $cnt -ge 3 ]; then
+  log "restart wanted: $why; failing ${age}s awake over $cnt checks"
+  rm -f $F $SSK; exit 1
+fi
 exit 0

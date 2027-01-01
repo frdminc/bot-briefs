@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# wd-limit SECONDS COMMAND [ARGS...]  
+# Hard wall-clock limit around a Monit program check or start/stop action.
+# GNU timeout puts COMMAND in its own process group and, after SECONDS, sends TERM to the whole
+# group, then KILL 10 s later, so children (gh, git, curl, ssh, restic) cannot outlive the limit
+# or keep pipes/locks open. Exit status: COMMAND's status, or 124 (TERM) / 137 (KILL) on timeout.
+# Monit's own "with timeout" stays as a second, outer limit.
+# Pause note: while the box is paused nothing runs; on resume a check may finish normally, and
+# the limit still bounds any hang that follows.
+limit=$1; shift
+exec /usr/bin/timeout -k 10s "$limit" "$@"

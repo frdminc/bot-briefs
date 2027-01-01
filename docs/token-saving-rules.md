@@ -54,3 +54,10 @@ When bots leave quiesce:
 3. Run one consolidated catch-up sweep across email, messages, calendars, repos and alerts from the quiet window. Do not replay every missed digest, and fold missed daily audits into a single current pass.
 4. Report once: routines restored, what was missed, and open decisions, most urgent first.
 5. Close the quiesce record with the time normal operation resumed.
+
+## 7. Reasoning effort
+- Avoid maximum reasoning effort unless it is clearly needed. Use a very high effort level only when there is measured evidence that it improves the result.
+
+## 8. Quiet monitoring
+- Monitoring scripts should send nothing, and use no model calls, while everything is healthy. Alert on persistent failures, limit reminders, and send one recovery notice.
+- Deterministic polling (for example, checking a mailbox every 15 minutes) can replace a scheduled model-based check. Keep model judgment for tasks that actually need it, and load large tool integrations only when needed.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # repo-discover: find repos that may need adding to repo-sync.
 #  1. Local: git clones on the box outside repo-sync's roots (asks), and clones inside them (auto).
-#  2. Server: GitHub/forgejo repos the operator owns or can access that appeared since the last run.
+#  2. Server: GitHub repos the operator owns or can access that appeared since the last run.
 # State in ~/.config/repo-sync: server-seen.txt, stubs.md (recorded but not cloned), ignore.txt (paths or owner/name to never ask about).
 # REPO_DISCOVER_DRY=1: report only, never write server-seen.txt.
 set -uo pipefail
@@ -21,7 +21,7 @@ while read -r d; do
   ignored "$d" && continue
   url=$(git -C "$d" remote get-url origin 2>/dev/null | sed -E 's#https://[^@/]*@#https://#')
   if inroots "$d"; then
-    [[ "$url" =~ github.com|forgejo.mit.edu ]] || echo "IN_ROOTS_NO_KNOWN_REMOTE $d ${url:-none}"
+    [[ "$url" =~ github.com|forgejo.example.org ]] || echo "IN_ROOTS_NO_KNOWN_REMOTE $d ${url:-none}"
   else
     echo "OUTSIDE_ROOTS $d ${url:-none}"
   fi
@@ -34,12 +34,7 @@ for p in 1 2 3 4 5 6 7 8 9 10; do
   n=$(echo "$r" | jq length); [ "$n" = 0 ] && break
   echo "$r" | jq -r '.[] | "github:\(.full_name) private=\(.private) fork=\(.fork) archived=\(.archived)"' >> "$tmp"
 done
-for p in 1 2 3 4 5; do
-  r=$(printf 'header = "Authorization: token %s"\n' "$FORGEJO_TOKEN" | curl -sf -K - "https://forgejo.mit.edu/api/v1/user/repos?limit=50&page=$p") || { echo "FORGEJO_API_FAILED"; break; }
-  n=$(echo "$r" | jq length); [ "$n" = 0 ] && break
-  echo "$r" | jq -r '.[] | "forgejo:\(.full_name) private=\(.private) fork=\(.fork) archived=\(.archived)"' >> "$tmp"
-done
-cloned=$(for r in "${ROOTS[@]}"; do find "$r" -maxdepth 3 -type d -name .git 2>/dev/null; done | xargs -r -n1 dirname | while read -r d; do git -C "$d" remote get-url origin 2>/dev/null; done | sed -E 's#https://[^@/]*@#https://#; s#\.git$##; s#https://github.com/#github:#; s#https://forgejo.mit.edu/#forgejo:#')
+cloned=$(for r in "${ROOTS[@]}"; do find "$r" -maxdepth 3 -type d -name .git 2>/dev/null; done | xargs -r -n1 dirname | while read -r d; do git -C "$d" remote get-url origin 2>/dev/null; done | sed -E 's#https://[^@/]*@#https://#; s#\.git$##; s#https://github.com/#github:#; s#https://forgejo.example.org/#forgejo:#')
 while read -r id rest; do
   grep -qxF "$id" "$C/server-seen.txt" && continue
   echo "$cloned" | grep -qixF "$id" && { [ "${REPO_DISCOVER_DRY:-0}" = 1 ] || echo "$id" >> "$C/server-seen.txt"; continue; }

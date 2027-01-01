@@ -87,6 +87,8 @@ After Hermes ran out of model quota at about 03:18 ET (cline2 DeepSeek Flash dai
 - Test by hand: `/home/box/agent-data/shared/watchdogs/bin/wd-hermes; echo $?; tail ~/.local/state/watchdogs/watchdog.log`
 
 ## 2026-10-24 18:3x ET — wd-ts-health fast restart for stale control long-poll
+Historical: superseded by the 2026-12-31 pause-aware Tailscale check at the end of this document.
+
 Cause: after box pauses (>~1 min "time jump detected"), tailscaled's control connection is dead but reused; it logs
 "map response long-poll timed out" every ~2 min and never recovers until restarted. Change: when Self.Online=false AND the
 last 400 log lines contain "long-poll timed out", restart after `WD_TS_FAST_SUSTAIN` (default 75 s) instead of 240 s.
@@ -164,3 +166,41 @@ This section supersedes the older backup schedule and "No Healthchecks.io accoun
 - **Backups** (`conf.d/backups.monitrc`): primary, secondary and critical backups run every 10 cycles (~5 min) and decide by elapsed time since last success (primary >= 55 min, secondary >= 115 min, critical >= 13 min; retry >= 15 min after a failure). `backup-freshness` (hourly) reads repo snapshots; `backup-monitor` (hourly) reads local run records, independent of snapshot times; weekly canary Sunday 06:20. Details in `restic-backup.md`.
 - `legacy-archive-cleanup` (`conf.d/legacy-archive-cleanup.monitrc`, `bin/wd-legacy-archive-cleanup`): daily at 05:25. Removes only old plain `/workspace/backups/box-backup-YYYYMMDD-HHMM.tar.gz` archives and their `.part-NN` pieces. Encrypted `box-secrets-*` files stay.
 - Healthchecks.io: primary, secondary, and rollback-scan checks ping URL files in `~/.config/box-backup/`. The rollback scan pings at most every 5 min, so its check should allow about 1 hour (period 1 h) before going down.
+
+## Recovery, timeouts and monitoring of monitors (2026-12-30 to 2026-12-31)
+
+Some recovery helpers named here are optional and are not included in this example repository; `watchdog-guardian` calls most of them only when they are present.
+
+### Automatic recovery after container replacement
+- `watchdog-ensure` launches helpers with a double fork so the calling shell does not wait for them.
+- `watchdog-ensure` and `watchdog-guardian` call `bin/monit-install`, which recreates runtime directories, installs Monit if needed, and falls back to a cached Monit binary if the package installation fails. Failed attempts are retried after 60 seconds. The same helper restores other system packages and saves the list of manually installed packages daily.
+- `bin/wd-ssh-recovery` saves SSH host keys, configuration, accounts, authorized keys and sudoers drop-ins in a root-only directory. The guardian refreshes this copy every 30 minutes while all dependencies are present. Restoration keeps the original SSH host keys.
+- `bin/ledger-venv-ensure` checks an optional shared accounting environment and, if it is missing or broken, builds a replacement separately and moves it into place only after success. A timed-out health check does not trigger a rebuild. Restores are detached and serialized by a lock, and failed automatic restores retry after 15 minutes. A separate optional helper restores `hledger`; a nightly job can cross-check the ledger and send alerts without including financial amounts.
+
+### GitHub CLI authentication and recovery
+- `bin/wd-gh-auth` checks the persisted GitHub CLI login every 15 minutes and after login changes or a container restart. It warns 72 hours before a reported token expiry and alerts when logged out. Reminders are at most once per 24 hours, followed by a recovery notice.
+- `bin/wd-gh-recovery` caches the binary and, in a private file (directory 0700, file 0600), the saved login and configuration. It restores missing files without overwriting an existing login. An explicit logout is respected and removes the saved login copy. Recovery of authentication data can be disabled and re-enabled.
+
+### Hard timeouts and box pauses
+- Every Monit program check, start/stop program and exec action runs through `bin/wd-limit SECONDS ...`. It sends TERM to the whole process group, then KILL 10 seconds later. A check's limit is typically 15 seconds shorter than Monit's own timeout.
+- Notification requests set a 10-second connection timeout and a 30-second total timeout.
+- The guardian records a box pause in `~/.local/state/watchdogs/last-pause` when the gap between its iterations exceeds 180 seconds.
+- While Monit's uptime is under 180 seconds, checks in the "Initializing" state are treated like "Waiting". A check that is still initializing after that is reported.
+
+### Pause-aware Tailscale check
+- `wd-ts-health` reads JSON status and checks the control plane separately from the data plane (peer pings and the Serve URL).
+- Failure time uses the monotonic clock, which does not advance while the box is paused. There is a 300-second grace period after a pause.
+- It tries once per failure episode to close stale control connections. It requests a restart after at least three failing checks and 300 seconds of awake failure for an unresponsive daemon or broken data plane, or 900 seconds when only the control plane is offline.
+
+### Monitor for failed monitors
+- `bin/wd-monit-health` is a zero-token monitor called every minute by the guardian, so it still runs when Monit is down, and also by Monit itself. It evaluates every 10 minutes.
+- It alerts if Monit has been down for 5 minutes or more, or if a Monit service is bad on two consecutive evaluations.
+- It alerts once per new or changed set of failures, reminds every 8 hours while failures persist, and sends one recovery notice. Healthy runs are silent.
+
+### Independent and off-box monitors
+- `bin/wd-second-monitor` runs from the guardian loop every minute and does not depend on Monit scheduling. It checks the Monit process, other processes and local endpoints, and uploads its status to a separate VPS every 5 minutes.
+- A systemd timer on that VPS runs an off-box checker every 10 minutes. It alerts when the box heartbeat is fresh but Monit is not running, when the second monitor reports problems, or when the box heartbeat is stale for more than 3 hours.
+
+### Backup locks and repository updates
+- Critical backups have their own lock; see `restic-backup.md`.
+- `wd-ops-update` switches a clean operations checkout back to the default branch and fast-forwards it only if the current branch tip is already contained in the default branch. Otherwise it reports the problem and exits non-zero. It never resets or deletes branches.
