@@ -5,6 +5,7 @@ Tracks ChatGPT Codex subscription "Usage limit resets" credits (openai/codex rat
 not the OpenAI API prepaid balance. Python 3 stdlib only; no model calls.
 
 State:  ~/.local/state/codex-resets/credits.json
+        (created automatically by a --write-state run when the credit count is known)
 Usage:  aiuse --json, or `codexbar usage --provider codex --json`, or a Mac/box
         snapshot under ~/.local/state (see --usage-json).
 
@@ -405,7 +406,7 @@ def _is_weekly(win: dict[str, Any]) -> bool:
     return "week" in label
 
 
-def extract_codex_usage(doc: Any, source: str) -> dict[str, Any] | None:
+def _extract_codex_usage(doc: Any, source: str) -> dict[str, Any] | None:
     if not isinstance(doc, dict):
         return None
     accounts: list[Any] = []
@@ -429,6 +430,16 @@ def extract_codex_usage(doc: Any, source: str) -> dict[str, Any] | None:
         limits = None
         if isinstance(usage, dict):
             limits = usage.get("rateLimit") or usage.get("rateLimits") or usage.get("limits") or usage.get("windows")
+        if not isinstance(limits, list) and isinstance(usage, dict):
+            # CodexBar CLI stores usage windows as primary / secondary / tertiary.
+            limits = []
+            for name in ("primary", "secondary", "tertiary"):
+                win = usage.get(name)
+                if isinstance(win, dict):
+                    win = dict(win)
+                    if not win.get("label") and not win.get("name"):
+                        win["label"] = "Codex weekly" if _is_weekly(win) else name
+                    limits.append(win)
         if isinstance(limits, list):
             for win in limits:
                 if isinstance(win, dict):
@@ -519,6 +530,104 @@ def extract_codex_usage(doc: Any, source: str) -> dict[str, Any] | None:
         if used is not None or windows or avail is not None:
             break
     return found
+
+
+def extract_codex_usage(doc: Any, source: str) -> dict[str, Any] | None:
+    # CodexBar CLI JSON is an array of providers.
+    if isinstance(doc, list):
+        doc = next(
+            (d for d in doc if isinstance(d, dict) and str(d.get("provider") or "").lower() == "codex"),
+            None,
+        )
+    got = _extract_codex_usage(doc, source)
+    if got is None or not isinstance(doc, dict):
+        return got
+    usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else doc
+    reset = usage.get("codexResetCredits")
+    raw: list[Any] | None = None
+    if isinstance(reset, dict) and isinstance(reset.get("credits"), list):
+        raw = reset["credits"]
+    elif isinstance(doc.get("resetCredits"), dict):
+        summary = doc["resetCredits"]
+        count = _int_or_none(summary.get("available"))
+        if got.get("available_count") is None and count is not None:
+            got["available_count"] = count
+        raw = [{"status": "available", "expires_at": summary.get("nextExpiresAt")}]
+    if raw is not None:
+        details = []
+        for c in raw:
+            if not isinstance(c, dict) or str(c.get("status") or "available").lower() != "available":
+                continue
+            raw_exp = c.get("expires_at") or c.get("expiresAt")
+            exp = parse_dt(raw_exp) if isinstance(raw_exp, str) else None
+            if exp is None:
+                continue
+            exp_s = iso(exp)
+            details.append({
+                "id": str(c.get("id") or exp_s),
+                "expires_at": exp_s,
+                "status": "unused",
+                "source": "codexbar",
+            })
+        got["reset_credits"] = details
+    return got
+
+
+def fetch_codexbar() -> dict[str, Any] | None:
+    bar = shutil.which("codexbar") or str(HOME / ".local/bin/codexbar")
+    if not os.path.isfile(bar):
+        return None
+    try:
+        p = subprocess.run(
+            [bar, "usage", "--provider", "codex", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=LIVE_TIMEOUT,
+            env={**os.environ, "NO_COLOR": "1"},
+        )
+        if p.returncode == 0 and p.stdout:
+            return extract_codex_usage(json.loads(p.stdout), "codexbar usage --provider codex")
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
+        pass
+    return None
+
+
+def add_reported_credits(state: dict[str, Any], usage: dict[str, Any] | None, now: datetime) -> bool:
+    """Add CodexBar expiry details without duplicating manually recorded credits."""
+    details = (usage or {}).get("reset_credits")
+    if not isinstance(details, list):
+        return False
+    current = state["credits"]
+    matched: set[int] = set()
+    pending = []
+    for d in details:
+        found = next(
+            (i for i, c in enumerate(current) if i not in matched and str(c.get("id") or "") == d["id"]),
+            None,
+        )
+        if found is None:
+            pending.append(d)
+        else:
+            matched.add(found)
+    changed = False
+    for d in pending:
+        exp = parse_dt(d["expires_at"])
+        found = next(
+            (
+                i for i, c in enumerate(current)
+                if i not in matched and credit_expiry(c) == exp and c.get("source") != "codexbar"
+            ),
+            None,
+        )
+        if found is not None:
+            matched.add(found)
+            continue
+        if exp is not None and exp <= now:
+            continue
+        current.append({**d, "recorded_at": iso(now)})
+        matched.add(len(current) - 1)
+        changed = True
+    return changed
 
 
 def weekly_window(usage: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -894,11 +1003,57 @@ def run(argv: list[str] | None = None) -> int:
 
     now = now_from(args.now)
     state_path = Path(args.state) if args.state else DEFAULT_STATE
-    state = load_state(state_path)
+    real_write = bool(args.write_state and not args.now and not os.environ.get("CODEX_RESETS_NOW"))
+    missing = not state_path.exists() and not state_path.is_symlink()
+    initialize = missing and real_write
+    state = {"credits": []} if initialize else load_state(state_path)
     usage_path = Path(args.usage_json) if args.usage_json else None
     usage = discover_usage(usage_path, live=not args.no_live, state=state)
 
+    env_usage = os.environ.get("CODEX_RESETS_USAGE_JSON", "")
+    explicit_env = bool(env_usage and os.path.isfile(env_usage))
+    live = not args.no_live and usage_path is None and not explicit_env
+    source = str((usage or {}).get("source") or "")
+    authoritative = bool(usage and not usage.get("error") and (
+        usage_path is not None
+        or source in {"aiuse --json", "codexbar usage --provider codex"}
+        or (explicit_env and source.startswith("CODEX_RESETS_USAGE_JSON="))
+    ))
+    avail = _int_or_none((usage or {}).get("available_count"))
+    known = len(_unexpired_unused(state, now))
+    needs_details = avail is None or (
+        avail > known and not (usage or {}).get("reset_credits")
+    )
+    if real_write and live and needs_details and source != "codexbar usage --provider codex":
+        bar_usage = fetch_codexbar()
+        if bar_usage and bar_usage.get("available_count") is not None:
+            usage = bar_usage
+            authoritative = True
+
+    if initialize:
+        avail = _int_or_none((usage or {}).get("available_count"))
+        if not authoritative or avail is None or avail < 0:
+            raise SystemExit(
+                f"codex-resets-check: state file missing: {state_path}; "
+                "current Codex reset credit count is unknown, state not created"
+            )
+        if state_path.exists() or state_path.is_symlink():
+            state = load_state(state_path)
+            initialize = False
+        else:
+            state = {
+                "version": 1,
+                "timezone": "America/New_York",
+                "resets_page": "https://chatgpt.com/codex/settings/usage",
+                "resets_what": "Codex ChatGPT subscription rate limit (openai/codex), not the OpenAI API prepaid balance",
+                "recorded_at": iso(now),
+                "source": (usage or {}).get("source") or "usage",
+                "credits": [],
+            }
+
     changed = reconcile_credits(state, usage, now)
+    if real_write and authoritative:
+        changed = add_reported_credits(state, usage, now) or changed
     # Always persist last_seen counters when asked, even if no credit status changed.
     if args.write_state:
         write_state(state_path, state)
@@ -914,6 +1069,16 @@ def run(argv: list[str] | None = None) -> int:
         "items": items,
         "markdown": render_md(items, usage, now, unused_n),
     }
+    if initialize:
+        payload["state_initialized"] = True
+    live_count = _int_or_none((usage or {}).get("available_count"))
+    payload["available_credits"] = live_count
+    count_text = str(live_count) if live_count is not None else "unknown"
+    payload["markdown"] = payload["markdown"].replace(
+        f"Unused reset credits on file: {unused_n}.",
+        f"Unused reset credits on file: {unused_n}. Reported available reset credits: {count_text}.",
+        1,
+    )
     if args.json:
         json.dump(payload, sys.stdout, indent=2)
         sys.stdout.write("\n")

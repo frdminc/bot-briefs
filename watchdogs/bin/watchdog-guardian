@@ -1,11 +1,67 @@
 #!/usr/bin/env bash
 # Tiny loop that restarts monit if it dies (monit in turn watches this guardian). Single instance via flock.
-exec 9>/home/box/.local/state/watchdogs/guardian.lock; flock -n 9 || exit 0
-RC=/home/box/.config/monit/monitrc; LOG=/home/box/.local/state/watchdogs/watchdog.log
+export PATH="$PATH:/home/box/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ST=/home/box/.local/state/watchdogs
+B=/home/box/agent-data/shared/watchdogs/bin
+mkdir -p "$ST" /home/box/.local/share/tailscale /home/box/.beeper/logs
+exec 9>"$ST/guardian.lock"; flock -n 9 || exit 0
+LOG=$ST/watchdog.log
 while true; do
-  if ! monit -c $RC status >/dev/null 2>&1; then
-    echo "$(date '+%F %T %Z') [monit] not running; starting (guardian)" >> $LOG
-    monit -c $RC 9>&- >/dev/null 2>&1
+  mkdir -p "$ST"
+  # 2026-12-31 COD-121: record box pauses/freezes. The loop sleeps 60 s; a wall-clock gap
+  # over 180 s between iterations means the box was paused or frozen. Logged once per gap.
+  now_s=$(date +%s); prev_s=$(cat "$ST/guardian.tick" 2>/dev/null || echo 0)
+  if [[ $prev_s =~ ^[0-9]+$ ]] && [ "$prev_s" -gt 0 ] && [ $((now_s - prev_s)) -gt 180 ]; then
+    echo "$(date '+%F %T %Z') [guardian] box pause/freeze detected: $((now_s - prev_s))s since previous guardian loop" >> "$LOG"
+    echo "$((now_s - prev_s)) $prev_s $now_s" > "$ST/last-pause"
+  fi
+  echo "$now_s" > "$ST/guardian.tick"
+  pid=$(cat "$ST/monit.pid" 2>/dev/null || true)
+  if ! { [[ $pid =~ ^[0-9]+$ ]] && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = monit ]; }; then
+    echo "$(date '+%F %T %Z') [monit] not running; starting (guardian)" >> "$LOG"
+    if command -v monit >/dev/null 2>&1; then
+      "$B/monit-install" --start 9>&- >/dev/null 2>&1 || true
+    fi
+  fi
+  if ! "$B/monit-install" --check 9>&-; then
+    ( setsid nohup "$B/monit-install" >/dev/null 2>&1 < /dev/null 9>&- & )
+  fi
+  # 2026-12-31 COD-126: restore the shared ledger venv, about every 5 minutes.
+  if [ -x "$B/ledger-venv-ensure" ]; then
+    LVST=$ST/ledger-venv-last-check
+    if [ ! -f "$LVST" ] || [ -n "$(find "$LVST" -mmin +4 2>/dev/null)" ]; then
+      touch "$LVST"
+      timeout -k 5 90 "$B/ledger-venv-ensure" --background 9>&- </dev/null >> "$LOG" 2>&1 || true
+    fi
+  fi
+  if [ -x "$B/hledger-ensure" ]; then
+    HLST=$ST/hledger-last-check
+    if [ ! -f "$HLST" ] || [ -n "$(find "$HLST" -mmin +4 2>/dev/null)" ]; then
+      touch "$HLST"
+      timeout -k 5 45 "$B/hledger-ensure" --background 9>&- </dev/null >> "$LOG" 2>&1 || true
+    fi
+  fi
+  # Keep gh binaries, saved login, and git credential helpers recoverable.
+  if [ -x "$B/wd-gh-recovery" ]; then
+    timeout -k 5 30 "$B/wd-gh-recovery" ensure 9>&- </dev/null >> "$LOG" 2>&1 || true
+  fi
+  # Keep the persistent SSH recovery copy current, including authorized keys.
+  if [ ! -f "$ST/ssh-recovery-saved" ] || [ -n "$(find "$ST/ssh-recovery-saved" -mmin +30 2>/dev/null)" ]; then
+    if "$B/monit-install" --check 9>&-; then
+      if sudo -n "$B/wd-ssh-recovery" save 9>&- </dev/null >> "$LOG" 2>&1; then
+        touch "$ST/ssh-recovery-saved"
+      fi
+    fi
+  fi
+  # 2026-12-30: zero-token monitor for failed monitors. Runs every loop; it self-limits
+  # service evaluation to every 10 min and alerts Chief of Staff only on persistent failures
+  # or when monit has been down >= 5 min (e.g. monit missing after a container replacement).
+  if [ -x "$B/wd-monit-health" ]; then
+    timeout -k 5 150 "$B/wd-monit-health" --from-guardian 9>&- </dev/null >/dev/null 2>&1 || true
+  fi
+  # 2026-12-31 COD-121: second, independent monitor (does not depend on Monit scheduling).
+  if [ -x "$B/wd-second-monitor" ]; then
+    timeout -k 5 90 "$B/wd-second-monitor" 9>&- </dev/null >/dev/null 2>&1 || true
   fi
   sleep 60 9>&-
 done

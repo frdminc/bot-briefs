@@ -255,11 +255,29 @@ def run(argv: list[str] | None = None) -> int:
     from contextlib import redirect_stdout
 
     captured = io.StringIO()
-    with redirect_stdout(captured):
-        rc = crc.run(check_argv)
-    if rc not in (0,):
-        print(f"coding-gather: codex-resets-check exited {rc}", file=sys.stderr)
-    resets = json.loads(captured.getvalue() or "{}")
+    error = None
+    resets = {}
+    try:
+        with redirect_stdout(captured):
+            rc = crc.run(check_argv)
+        if rc not in (0,):
+            raise RuntimeError(f"codex-resets-check exited {rc}")
+        resets = json.loads(captured.getvalue() or "{}")
+        if not isinstance(resets, dict) or not resets:
+            raise ValueError("codex-resets-check returned no data")
+    except (SystemExit, Exception) as e:
+        error = str(e) or type(e).__name__
+    if error:
+        print(f"coding-gather: {error}", file=sys.stderr)
+        resets = {
+            "now": crc.iso(now),
+            "now_et": crc.fmt_et(now),
+            "error": error,
+            "unused_credits": None,
+            "available_credits": None,
+            "items": [],
+            "markdown": f"Codex reset credits: unknown / missing. {error}" + chr(10),
+        }
 
     fs = None if args.no_fs_poller else fs_poller_payload()
     brief_items, brief_err = ([], None) if args.no_brief_items else brief_open_items()

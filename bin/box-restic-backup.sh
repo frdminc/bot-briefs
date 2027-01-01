@@ -298,6 +298,19 @@ stage_sudo_file() {
   return 1
 }
 
+# Preserve the root-only SSH recovery directory and its original ownership in a private archive.
+stage_ssh_recovery() {
+  local archive="$STAGE/sysfiles/watchdog-recovery-ssh.tar"
+  if sudo -n flock -s -w 10 /run/watchdog-ssh-recovery.lock \
+       tar --numeric-owner -C /home/box/.local/share/watchdog-recovery -cf - ssh > "$archive" 2>/dev/null \
+       && chmod 600 "$archive" \
+       && tar -tf "$archive" >/dev/null 2>&1; then
+    return 0
+  fi
+  rm -f "$archive"
+  return 1
+}
+
 # Consistent copies of *.db/*.sqlite under $1 into $STAGE/dbsnap/<abs path>
 snapshot_dbs() {
   [[ -d $1 ]] || return 0
@@ -671,8 +684,13 @@ PY
       [[ -n $u ]] || continue
       if [[ -d $u && ! -L $u ]]; then
         printf '%s\n' "$u" >> "$STAGE/excludes.unreadable"
-        UNREADABLE_EXCLUDED_PATHS+=("$u")
-        log "WARN: excluded unreadable directory: $u"
+        if [[ $H == /home/box && $u == /home/box/.local/share/watchdog-recovery/ssh ]] && stage_ssh_recovery; then
+          STAGED_UNREADABLE_FILES+=("$u")
+          log "staged unreadable directory via sudo: $u"
+        else
+          UNREADABLE_EXCLUDED_PATHS+=("$u")
+          log "WARN: excluded unreadable directory: $u"
+        fi
       elif [[ -f $u && ! -L $u ]]; then
         if sudo -n test -r "$u" 2>/dev/null && stage_sudo_file "$u"; then
           printf '%s\n' "$u" >> "$STAGE/excludes.unreadable"

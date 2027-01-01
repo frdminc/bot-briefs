@@ -155,6 +155,7 @@ for d in "${REPOS[@]}"; do
   echo "=== REPO $d"
   echo "origin: ${url:-NONE}"
   if [ -z "$url" ] || ! [[ "$url" =~ github.com|forgejo.mit.edu ]]; then echo "status: NO_KNOWN_REMOTE"; continue; fi
+  if [[ "$url" == *forgejo.mit.edu* ]]; then echo "status: SKIPPED_FORGEJO (forgejo.mit.edu fetching dropped 2026-12-29)"; continue; fi
 
   # 1. snapshot uncommitted work (tracked diffs + untracked files), never modify it
   dirty=$(git -C "$d" status --porcelain=v1 --untracked-files=all | grep -v '^!!' || true)
