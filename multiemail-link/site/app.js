@@ -22,7 +22,7 @@
   if (F.routeOf(location.pathname, location.search) === "e") {
     var e = F.extractE(location.pathname, location.search);
     var pk = F.pickerButtons(e.th, e.account, e.midRaw);
-    document.title = "Open email";
+    document.title = "Open email: choose app (Dodosend, Gmail, FairEmail)";
     if (e.badPath || (!pk.thOk && !pk.midOk)) {
       $("bad").hidden = false;
       $("bad-reason").textContent = e.badPath ? "Unknown path."
