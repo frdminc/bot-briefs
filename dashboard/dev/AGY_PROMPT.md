@@ -80,19 +80,14 @@ FTS5: reports_fts(title, body_md, content='reports', content_rowid='id') and ite
   1) first source URL in the item's own text, normalized (strip fragments/query except for Gmail ids, trailing slashes);
      preferred hosts: github.com, forgejo.*, *.atlassian.net/jira, mail.google.com / dodosend.com /
      dodo-link.pages.dev / dodosend://thread/<id> (use the thread id: key "gmail:<id>"),
-     gerrit.*, any other non-sheet URL. Displayed email thread links are a pair:
-     [ ](https://dodosend.com/t/<16hex>?account=<email>) then
-     [ ](https://mail.google.com/mail/?authuser=<email>#all/<16hex>) (account from host
-     config; use the same mailbox in both). Items keyed gmail:<id> render this
-     pair, with no text label in front of it (the surrounding sentence says what
-     the email is). In markdown/chat the link text of each is a single regular
-     space (2026-11-15 rule; older 🍎/🤖, ·, and word labels like Gmail/Dodosend/
-     macOS/Android are rewritten). The web UI draws the vendored Dodosend and
-     Gmail favicons (briefs/static/favicon-*.png, alt "Dodosend"/"Gmail") as
-     the links. Rewrite legacy
-     dodo-link / dodosend:// to Dodosend https; keep
-     mail.google.com thread links as Gmail web. Gmail search links may stay
-     mail.google.com only when no thread id is known.
+     gerrit.*, any other non-sheet URL. Displayed email thread links are ONE link per email:
+     [📬](https://multiemail-link.pages.dev/e/?th=<16hex>&account=<email>&mid=<urlencoded-msgid>)
+     Use the correct mailbox and strip < > from the RFC 822 Message-ID before URL-encoding;
+     omit &mid=... only if unavailable. Items keyed gmail:<id> render this picker link,
+     which lets the reader choose Dodosend, Desktop Gmail, FairEmail, or Mobile Gmail.
+     The web UI shows one vendored picker favicon. Fold legacy Dodosend, dodo-link,
+     Gmail, and fairemail-link.pages.dev thread links into the single picker link.
+     Gmail search links may stay mail.google.com only when no thread id is known.
   2) a Gmail thread id written in text ("thread 0123456789abcdef" / "threadId") -> "gmail:<id>";
   3) else "h:" + sha1(normalized title)[:12] where normalized = lowercase, links→labels, strip flags words (new, updated,
      resolved, still, now), strip dates/times/numbers, punctuation, collapse spaces, first 12 words.
